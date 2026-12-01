@@ -169,6 +169,13 @@ export async function claimCheckin(client: MadaoClient): Promise<CheckinState> {
   const state = await queryCheckin(client)
   if (!state.available) return state
   if (!state.claimable || state.status !== 'ELIGIBLE') {
+    // 「已领未确认」要真的补一次 confirm。以前这里只在文案里写「已自动补
+    // confirm」却没调用，自动签到走的正是本函数，于是 CLAIMED 会一直卡住；
+    // 只有「领全部」那条路径会补。confirm 不校验状态机（见 confirmClaim 注释），
+    // 所以只对 CLAIMED 调，别对 CONFIRMED / CONSUMED 乱发。
+    const confirmed = state.status === 'CLAIMED' ? await confirmClaim(client, DAILY_CHECKIN_CAMPAIGN) : false
+    // confirm 成功后对外状态要跟着推进，否则文案说「已补确认」、字段还停在 CLAIMED。
+    const nextStatus = confirmed ? 'CONFIRMED' : state.status
     // 说明为什么不能领 —— 光说「当前不可领取」会被误读成「没签过」。
     // 上游四态里后三者都表示今天已经领到了（CONSUMED = 当天已用掉）。
     const why =
@@ -177,9 +184,16 @@ export async function claimCheckin(client: MadaoClient): Promise<CheckinState> {
         : state.status === 'CONFIRMED'
           ? '今日已领取（已到账）'
           : state.status === 'CLAIMED'
-            ? '今日已领取（待确认，已自动补 confirm）'
+            ? confirmed
+              ? '今日已领取（待确认，已补确认）'
+              : '今日已领取（待确认，补确认失败，下轮再试）'
             : '当前不可领取'
-    return { ...state, claimed: false, reason: `${why}（status=${state.status ?? 'null'}）` }
+    return {
+      ...state,
+      claimed: false,
+      status: nextStatus,
+      reason: `${why}（status=${nextStatus ?? 'null'}）`,
+    }
   }
   const r = (await client.postJson('/v1/ops/claim', {
     campaignId: DAILY_CHECKIN_CAMPAIGN,

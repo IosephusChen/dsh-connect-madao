@@ -2,6 +2,40 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 0.9.3 — 2026-12-01
+
+本版聚焦「远程可用」与「签到链路补漏」，来自两份社区贡献：
+
+- 远程访问与渠道合并两项修复来自 **[@IosephusChen](https://github.com/IosephusChen)**
+  的 [PR #2](https://github.com/XLNC-L/dsh-connect-madao/pull/2)。
+- `claimCheckin` 漏补 `confirm` 的缺陷修复思路来自
+  **[@KaenFelix](https://github.com/KaenFelix)** 的
+  [PR #4](https://github.com/XLNC-L/dsh-connect-madao/pull/4)。
+
+### 修复
+
+- **远程/ NAS 访问时设置页连不上桥接** —— 设置面板与状态胶囊原来直连浏览器所在设备的
+  `127.0.0.1:8765`：在电脑上访问 NAS 上的 DSH 时该地址指向电脑自身，手机上则指向手机，
+  都够不到真正跑在 NAS 上的桥接服务。现在改为经 DSH 同源转发（`connection.fetch.register`）
+  把固定的账号/诊断/模型查询请求转给本地桥接；转发前确认桥接已监听，未就绪或端口被占时
+  返回 503，避免把凭证发给别的进程。接口校验 JSON 与请求体大小、拒绝任意路径与重定向，
+  并透传取消信号与上游错误。
+- **码道模型被其它渠道配置覆盖而消失** —— 当 profile 里已有手动添加的模型来源时，
+  码道模型可能不出现在选择列表。现在改由插件通过 `configEditor.configuration()/edit()`
+  在运行时把码道渠道合并进现有配置，保留 ark 等其它 provider；同名用户配置存在时保留用户
+  版本并提示冲突，端口变化时同步更新连接地址，模型无变化时不重复写入。插件安装包与命令行
+  工具不再写入整份 provider 配置，统一交给插件同步，避免互相覆盖。
+- **`claimCheckin` 在「已领未确认」时不补 `confirm`** —— 面板「领取」按钮走的
+  `claimCheckin`，在活动已处于 `CLAIMED` 时只写了「已自动补 confirm」的文案却没真正
+  调用接口（真正调用只发生在「刚 claim 成功」那条路径），于是状态会一直卡在 `CLAIMED`。
+  现在对 `status === 'CLAIMED'` 的活动会真正发一次 `confirm`，并把对外状态推进到
+  `CONFIRMED`；失败时如实停在 `CLAIMED` 并提示下轮再试，绝不假装已确认。
+
+### 测试
+
+- 新增 `claimCheckin` + `CLAIMED` 的回归用例两条（成功推进 / 失败不推进），
+  已做 A/B 对照：修复前两条失败、修复后通过。
+
 ## 0.9.2 — 2026-11-20
 
 本版主要来自社区贡献者 **[@vzhentian1-design](https://github.com/vzhentian1-design)** 的

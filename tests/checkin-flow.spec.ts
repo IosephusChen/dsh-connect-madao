@@ -179,6 +179,34 @@ test('claimCheckin：ELIGIBLE 时 claim 后自动 confirm', async () => {
   assert.deepEqual(paths(calls), ['/v1/ops/claim', '/v1/ops/confirm'])
 })
 
+test('claimCheckin：status=CLAIMED 时真的补 confirm 并推进状态（0.9.2 的真 bug）', async () => {
+  // 回归：0.9.2 的 claimCheckin 在 CLAIMED 分支只写了「已自动补 confirm」文案，
+  // 却没真调用 confirmClaim（只有刚 claim 成功那条路径才调）。自动签到走的正是
+  // 本函数，于是 CLAIMED 会一直卡住。这条用例把「文案必须兑现为真实请求」钉死。
+  const { client, calls } = fakeClient([
+    { campaignId: 34, title: '每日签到领100积分', type: 'USER_LOGIN', extra: { triggerEvent: 'user.login' }, status: 'CLAIMED', claimable: false },
+  ])
+  const r = await claimCheckin(client)
+
+  // 必须真的发出 confirm，且不能重复 claim
+  assert.deepEqual(paths(calls), ['/v1/ops/confirm'])
+  assert.equal(r.claimed, false)
+  // 状态要从 CLAIMED 推进到 CONFIRMED，否则文案说「已补确认」、字段还停在 CLAIMED
+  assert.equal(r.status, 'CONFIRMED')
+  assert.match(r.reason, /已补确认/)
+})
+
+test('claimCheckin：status=CLAIMED 且 confirm 失败时，状态不推进并提示下轮再试', async () => {
+  const { client, calls } = fakeClient(
+    [{ campaignId: 34, title: '每日签到领100积分', type: 'USER_LOGIN', extra: { triggerEvent: 'user.login' }, status: 'CLAIMED', claimable: false }],
+    { confirmCode: 500 },
+  )
+  const r = await claimCheckin(client)
+  assert.deepEqual(paths(calls), ['/v1/ops/confirm'])
+  assert.equal(r.status, 'CLAIMED', 'confirm 失败不能假装推进到 CONFIRMED')
+  assert.match(r.reason, /补确认失败/)
+})
+
 test('claimCheckin：CONSUMED 时措辞说明「今日已领取」，不误导成没签', async () => {
   const { client } = fakeClient([
     { campaignId: 34, title: '每日签到领100积分', type: 'USER_LOGIN', extra: { triggerEvent: 'user.login' }, status: 'CONSUMED', claimable: false },
