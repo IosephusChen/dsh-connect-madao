@@ -4,6 +4,8 @@
 
 自签 `SDK-HMAC-SHA256`、P-256 密钥协商、SM4-GCM 载荷加解密，对外提供 OpenAI 兼容接口，带设置面板与状态胶囊。
 
+支持远程/NAS 部署（请求经 DSH 同源转发）、模型渠道运行时合并、可选的自动签到（默认关闭）。
+
 ---
 
 ## 状态
@@ -11,12 +13,14 @@
 | 部分 | 状态 |
 |---|---|
 | 协议逆向 | ✅ 全部实测确认 |
-| 密码层（ECDH / SM4-GCM / 签名） | ✅ 单测 18 项通过 |
+| 密码层（ECDH / SM4-GCM / 签名） | ✅ 单测通过 |
 | 凭证（AK/SK → 自动换 STS） | ✅ 端到端验证 |
 | OpenAI 兼容 HTTP 服务 | ✅ 流式 + 非流式均验证 |
-| 福利活动（签到 / 确认 / 到期预警） | ✅ 单测 38 项通过 |
-| 前端设置面板 | ✅ 构建通过（50.4KB bundle） |
+| 福利活动（签到 / `confirm` / 多活动白名单 / 到期预警） | ✅ 单测 + 真机验证 |
+| 自动签到（默认关闭 + 开关） | ✅ 真机验证（runs / 节流 / 已领判定） |
+| 前端设置面板 + 侧栏入口 + 浅色配色 | ✅ 构建通过（61.9KB bundle） |
 | 输入框状态胶囊 | ✅ 构建通过 |
+| 单测总数 | ✅ **129 项通过**（`node --test --experimental-strip-types tests/*.spec.ts`） |
 
 **已实测打通**：`doctor` 四步全绿，HTTP 流式返回 `reasoning_content` + `content` + `[DONE]`，非流式返回完整 JSON。
 
@@ -99,6 +103,20 @@ node lib/bin.js models --write # 刷新插件条目补丁；模型目录由插�
 
 需要 DSH Web Host 支持 `connection.fetch.register` 的精确 API 路由；接口已按 DSH 0.2.2-rc.5 核对。通过远程网页保存 AK/SK 前请使用可信的 HTTPS 入口；凭证保存在运行 DSH 的机器上。
 
+### 界面开关与自动签到
+
+设置页左侧导航里有一页「码道连接器」（也可从插件详情页打开）。「界面」页的两个开关**点一下立刻生效，不需要重启 DSH**：
+
+- **输入框状态胶囊显隐** —— 关掉后输入框右侧的「● 码道」不再出现。
+- **自动签到（默认关闭）** —— 只有你显式打开才运行，不打开一个请求都不发。开启后：
+  - 每分钟检查一次（不联网，只比对时间），发现当天可领就自动领；启动时会先补跑一轮（避免「10:05 关机、10:30 开机要等明天」）。
+  - 两次真实请求之间至少间隔 15 分钟，避免撞签到接口频率限制。
+  - 复用桥接那一份客户端与 STS 续期，不另起一套。
+  - 失败不放大：异常吞掉并记日志；凭据没就绪时安静跳过等下一轮。
+  - 面板显示上次结果：「已自动签到，+100 积分」/「今日已领取（已到账）」等。
+
+两个开关的状态落在 `$DSH_HOME/dsh-connect-madao-state.json`（`DSH_HOME` 未设时为 `~/.dsh`，权限 `0600`），通过桥接的 `GET/POST /settings` 读写（同样走上面的同源转发，远程可用）。
+
 ### 4. 手动接入（不走插件）
 
 如果不装插件，只要本地服务：
@@ -116,8 +134,11 @@ node lib/bin.js serve --port 8765
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/v1/chat/completions` | 对话，支持 `stream` |
-| GET | `/v1/models` | 12 个模型 |
+| GET | `/v1/models` | 当前网关模型清单（数量随上游动态变化，本机实测 9 个） |
 | GET | `/healthz` | 自检：凭证 / STS / 密钥协商 |
+| GET / POST | `/diag/account`、`/diag/checkin` | 账号额度、签到状态 |
+| POST | `/diag/checkin`、`/diag/checkin/all` | 签今天的到 / 领取全部可领活动 |
+| GET / POST | `/settings` | 界面开关与自动签到状态（`composerChip` / `autoCheckin`） |
 
 ---
 
@@ -135,12 +156,20 @@ src/
   sts-provider.ts STS 缓存与自动续期
   client.ts       协商缓存 + 签名 + 加密请求 + SSE 解密流
   credentials.ts  凭证加载（env / file）
-  server.ts       OpenAI 兼容 HTTP 服务
+  checkin.ts      签到：单活动 / 领全部 / confirm / 多活动白名单
+  credit-expiry.ts 积分到期预警（读 package_credit_expiring_amount）
+  settings.ts     界面设置（输入框胶囊、自动签到；落 $DSH_HOME/*-state.json）
+  auto-checkin.ts 自动签到调度器（默认关闭、每分钟 tick、15 分钟节流）
+  provider-profile.ts 模型渠道经 ConfigEditor 运行时合并（保留其它 provider）
+  remote-bridge.ts 远程/同源转发（connection.fetch.register，白名单固定路由）
+  server.ts       OpenAI 兼容 HTTP 服务（含 /diag/*、/settings、/v1/*）
   bin.ts          CLI：serve / doctor / models
   client/
-    index.ts      客户端插件入口（apply/inject/name）
-    Panel.tsx     设置面板（账号/模型/诊断/关于）
+    index.ts      客户端插件入口（apply/inject/name；注册 settings.section 等槽位）
+    Panel.tsx     设置面板（账号 / 界面 / 模型 / 诊断 / 关于）
     ComposerChip.tsx 输入框状态胶囊
+    settings.ts   客户端设置 store（订阅 + localStorage 首屏缓存）
+    SectionIcon.tsx 设置页侧栏「码道」图标
 lib/              构建产物
   index.js        宿主侧
   client.js       前端 bundle
@@ -193,7 +222,7 @@ lib/              构建产物
   `supports_images` 为真的 5 个模型才建议发图：glm-5.3-flash、deepseek-v4.1-flash、
   deepseek-v4.1-flash-1017、kimi-k3、kimi-k3.1-pro。
   音频和 file 类型仍会返回 `400 unsupported_content`。
-- **没有签到接口**：`/snap-manager` 与 `/v1/ops` 下 12 个候选路径全部 404（PROTOCOL.md §13.3）。
+- **签到接口已打通**（0.9.2 起）：早期版本判定「`/snap-manager`、`/v1/ops` 下 12 个候选路径全 404」是找错了路径。实际是 `GET /v1/ops/delivery?channel=IDE` 列活动、`POST /v1/ops/claim` 领取、`POST /v1/ops/confirm` 确认（四态 `ELIGIBLE → CLAIMED → CONFIRMED → CONSUMED`）。细节见 PROTOCOL.md §13.3。
 - **并发上限 3 个会话**（`TM.00001041`）。网关按 `user-session-id` 头计会话数，
   早期版本没带这个头，每次请求都被算作新会话，重启几次就把名额占满。
   现已固定复用同一个会话 id（按 AK 哈希），并在每次对话前后发 `heartbeat` 标
@@ -204,11 +233,12 @@ lib/              构建产物
   数字会随使用和活动变化，以网关返回为准。
 - **DSH 的上下文估算是虚高的**：pi-ai 在发请求前会自己估算上下文，把 `tools` 的
   JSON schema 按接近 1 token/字符 算，而那是英文+JSON，真实只有 1/3 左右。
-  DSH 自带 377 个工具，光 tools 就被估成 20 多万 token —— 于是 202752 的 GLM-5.2
-  被判超限，请求根本发不出去（`CONTEXT_WINDOW_EXCEEDED`）。
-  **实测同一请求打到网关只有 172491 tokens，完全在窗口内。**
-  插件已把报给 DSH 的 `contextWindow` 放大 2.5 倍，让它按自己的虚高数字能放行；
-  真正的保护留在桥接里，用网关给的真实窗口判断。
+  DSH 自带几百个工具，光 tools 就可能被估成十几二十万 token —— 于是 202752 的
+  GLM-5.2 被判超限，请求根本发不出去（`CONTEXT_WINDOW_EXCEEDED`），
+  而实测同一请求打到网关往往远在窗口内。
+  **历史演进**：早期把报给 DSH 的 `contextWindow` 放大 2.5 倍来绕过；副作用是界面把
+  窗口吹得过大、DSH 自动压缩按虚高值算导致「压缩失败」。**自 0.9.1 起改为如实上报
+  真实上下文窗口（系数 1.0）**，真正的保护留在桥接里，按网关给的真实窗口判断。
 - **桥接自己的估算也可能偏**：没有 tokenizer，只能按字符类型粗估，实测偏差
   1.15–2.0×（内容越重复、英文越多，偏差越大）。所以闸门放在窗口的 1.2 倍，
   宁可漏拦也不误拦 —— 误拦会让模型彻底不可用，漏拦只是网关返回空内容，
