@@ -245,9 +245,10 @@ lib/              构建产物
   [PR #2](https://github.com/XLNC-L/dsh-connect-madao/pull/2)：设置面板改走 DSH 同源转发
   （修复 NAS/远程访问时连不上本地桥接）、模型渠道经 `configEditor` 运行时合并
   （修复码道模型被其它渠道配置覆盖）。
-- **[@KaenFelix](https://github.com/KaenFelix)** —— 0.9.3 修复的 `claimCheckin` 在
-  `CLAIMED` 状态下没真正补 `confirm` 的缺陷，以及 `CONSUMED` 状态识别的完善，
-  思路来自他的 [PR #4](https://github.com/XLNC-L/dsh-connect-madao/pull/4)。
+- **[@KaenFelix](https://github.com/KaenFelix)** —— 0.10.0 的设置页侧栏入口、
+  自动签到（默认关闭）、`/settings` 界面开关与浅色模式配色修复，以及 0.9.3 修复的
+  `claimCheckin` 在 `CLAIMED` 状态下没真正补 `confirm` 的缺陷，均来自他的
+  [PR #4](https://github.com/XLNC-L/dsh-connect-madao/pull/4)。
 - **[@vzhentian1-design](https://github.com/vzhentian1-design)** —— 0.9.2 的
   `POST /v1/ops/confirm` 补全、多活动扫描 + `type`/`triggerEvent` 白名单、
   积分到期预警，以及 `LICENSE`，均来自他的

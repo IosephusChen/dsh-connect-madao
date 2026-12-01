@@ -9,10 +9,12 @@ const ALLOWED = new Set([
   'GET /diag/checkin',
   'GET /diag/test',
   'GET /v1/models',
+  'GET /settings',
   'POST /diag/checkin',
   'POST /diag/checkin/all',
   'POST /diag/credentials',
   'POST /diag/test',
+  'POST /settings',
 ])
 
 // Structural subset of DSH's HostConnectionHandle; no runtime DSH dependency.
