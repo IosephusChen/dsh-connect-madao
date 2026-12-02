@@ -36,6 +36,15 @@
   清单，而不是退回写死在源码里的旧兜底表 —— 后者会让 provider 里的模型 id
   对不上，选择器里全是点了不响的模型。缓存里的 `maxOutput` 一律收敛到 32768。
 
+### 修复（续）
+
+- **`max_completion_tokens` 不再被丢弃**。DSH 0.2.x 发的是 OpenAI 新字段
+  `max_completion_tokens`，老字段 `max_tokens` 往往不传；早期只认后者，于是
+  按模型上限算好的 32768 退回写死的 65536，实际发给网关的是两倍。日志表现为
+  `max_tokens=未传 max_completion_tokens=32768 → 实际发给网关=65536`。
+  现在按 `max_tokens ?? max_completion_tokens` 取值，并用 `clampMaxTokens()`
+  收敛到当前模型的上限。
+
 ### 其它
 
 - **额度查询失败退避**（30s → 60s → … → 5min）：面板连点「刷新额度」不再

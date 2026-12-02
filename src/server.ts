@@ -703,7 +703,6 @@ export async function chatCompletion(
 
   const body = normalizeRequest(rawBody, ctxModels)
   const wantStream = body.stream !== false
-  const upstreamBody = buildUpstreamBody(body)
   const id = `chatcmpl-${Date.now().toString(36)}`
   const model = body.model
 
@@ -729,6 +728,9 @@ export async function chatCompletion(
   // DSH 只能显示 `EMPTY_RESPONSE: returned a completed response with no content`，
   // 完全看不出真正原因（比如 294k 的会话塞给只有 202752 窗口的 GLM-5.2）。
   const info = ctxModels.find((m) => m.id === model)
+  // 输出上限按模型收敛（见 clampMaxTokens）。放在拿到 info 之后构建，
+  // 否则 max_completion_tokens 会被丢掉、退回 65536。
+  const upstreamBody = buildUpstreamBody(body, info?.maxOutput)
   // 估算要覆盖整个请求体（含 tools）——DSH 会带几百个工具定义，
   // 只算 messages 会严重低估，真超限时拦不住。
   const estMessages = estimateTokens(rawBody.messages)
