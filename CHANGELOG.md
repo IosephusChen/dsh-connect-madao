@@ -57,6 +57,22 @@
   重建会把它丢掉，网关于是按自己的默认值处理。用户以为已经声明了不留存，实际
   可能被存下来 —— 这不是性能问题，是数据留存承诺的问题。
 
+### 修复（续）
+
+- **启动时一次网络抖动会让插件永久报废**。2026-12-02 的真实事故：fnOS 升级后
+  Host 于 18:45 启动，那一刻网络还没恢复，所有凭证来源都在换 STS 时
+  `fetch failed`；之后网络早就通了，插件却**整整 8 小时**卡在
+  `stage:"credentials"`，只能重启才能救。
+  原因在 `ensureFreshClient()` 第一行 `if (!ctx.loaded) return` —— 凭证没加载上
+  时没有任何重试路径。现在按 30s → 5min 退避重试加载凭证，成功后清掉
+  `loadError` 并写一行 `credentials: 重试成功，桥接已恢复`；`/diag/test`
+  也不再在未加载时直接返回。
+- **网络错误不再只说 `fetch failed`**。Node 的 fetch 在网络层失败时把真正的
+  原因藏在 `error.cause.{code,syscall,hostname}` 里，不透出来用户只看到
+  「所有凭证来源都不可用 → fetch failed」，分不清是断网、DNS 还是证书问题。
+  现在会写成 `IAM 请求发不出去（ECONNREFUSED / connect iam....），…`。
+  顺带给 IAM 请求加了 15 秒超时（此前无超时，网络半断时会一直挂着）。
+
 ### 减少无谓往返
 
 - **企业角色信息缓存 10 分钟**。输入框胶囊每 60 秒调一次 `/diag/account`，
@@ -76,9 +92,9 @@
   此时调 ConfigEditor 抛 `HMR transactions cannot be nested`，而写入只在
   `apply()` 跑一次、没有重试。结构性错误（没有 configEditor、被更高层 patch
   覆盖）不重投。
-- 单测 129 → **184** 项，新增 `bridge-auth` / `models-cache` / `retry` /
+- 单测 129 → **187** 项，新增 `bridge-auth` / `models-cache` / `retry` /
   `chat-stream` / `account-and-credit` / `max-tokens` / `log-volume` /
-  `store-passthrough` / `roles-cache` 九组。每条修复都做了反向验证：去掉修复
+  `store-passthrough` / `roles-cache` / `credential-recovery` 十组。每条修复都做了反向验证：去掉修复
   后对应用例必须变红。
 
 ## 0.10.0 — 2026-12-01

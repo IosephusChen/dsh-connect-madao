@@ -85,6 +85,15 @@ interface Ctx {
    */
   stsFailures: number
   stsRetryAt: number
+  /**
+   * 凭证加载失败后的重试退避。
+   *
+   * 启动时网络抖一下就会让所有来源都失败，`ctx.loaded` 停在 null。以前
+   * 没有重试路径，插件会永久卡在「所有凭证来源都不可用」，直到重启
+   * （实测卡了 8 小时）。这里给它一个 30s → 5min 的退避重试。
+   */
+  credFailures: number
+  credRetryAt: number
   /** 最近一次成功读到的额度。退避窗口内直接回它，并标明已过期多久。 */
   creditStale?: CreditInfo & { staleMs: number; cachedAt?: number }
   /**
@@ -148,7 +157,25 @@ export function resetAccountState(ctx: Ctx, loaded: LoadResult): void {
 }
 
 async function ensureFreshClient(ctx: Ctx): Promise<void> {
-  if (!ctx.loaded) return
+  // 凭证没加载上（启动时断网、IAM 抖动、刚填完凭证）：按退避重试，
+  // 而不是一直返回 —— 否则一次冷启动时的网络故障会让插件永久不可用。
+  if (!ctx.loaded) {
+    if (Date.now() < ctx.credRetryAt) return
+    ctx.credFailures += 1
+    await loadClientInto(ctx)
+    if (ctx.loaded) {
+      ctx.credFailures = 0
+      ctx.credRetryAt = 0
+      chatLog('credentials: 重试成功，桥接已恢复')
+    } else {
+      const delay = backoffDelayMs(ctx.credFailures, CREDIT_BACKOFF_BASE_MS, CREDIT_BACKOFF_MAX_MS)
+      ctx.credRetryAt = Date.now() + delay
+      if (shouldLogFailure(ctx.credFailures)) {
+        chatLog(`credentials: 重试失败（第 ${ctx.credFailures} 次，退避 ${Math.round(delay / 1000)}s）`)
+      }
+    }
+    return
+  }
   // 账号判断放在最前面：即使不需要换 STS（例如直接用三件套），也可能换了账号。
   resetAccountState(ctx, ctx.loaded)
   if (!ctx.sts) return
@@ -190,6 +217,71 @@ export async function borrowClient(ctx: Ctx): Promise<MadaoClient | null> {
   return ctx.client
 }
 
+/**
+ * 按优先级加载凭证并建立 client：env → 加密文件 → 明文文件 → 旧路径 → 码道登录态。
+ *
+ * 只看"文件存在"不够：AK 被停用后文件还在、格式也对，但换 STS 会一直 0301，
+ * 用户就会被卡在一个用不了的来源上。所以每个来源都真连一次，用第一个能用的。
+ *
+ * 抽成函数是为了**失败后能重试**：以前这段只在 startServer 里跑一次，启动时
+ * 网络抖一下（`fetch failed`），ctx.loaded 就永远是 null，之后
+ * `ensureFreshClient()` 第一行 `if (!ctx.loaded) return` 直接返回 ——
+ * 插件永久停在「所有凭证来源都不可用」，直到重启。实测就是这么卡了 8 小时。
+ */
+async function loadClientInto(
+  ctx: Ctx,
+  opts: { gateway?: string; credentialPath?: string } = {},
+): Promise<void> {
+  try {
+    if (await migratePlaintextToEncrypted()) {
+      chatLog('credentials: 已把明文凭证迁移为 DPAPI 加密')
+    }
+
+    const candidates = await candidateCredentials(opts.credentialPath)
+    if (candidates.length === 0) {
+      throw new Error('未找到任何可用凭证来源（环境变量 / 凭证文件 / 码道登录态）')
+    }
+
+    const failures: string[] = []
+    for (const c of candidates) {
+      try {
+        if (c.key.securityToken) {
+          const probe = new MadaoClient({
+            credentials: { ak: c.key.ak, sk: c.key.sk, securityToken: c.key.securityToken },
+            gateway: opts.gateway,
+          })
+          await probe.ensureSessionKey()
+          ctx.loaded = c
+          ctx.client = probe
+          ctx.loadError = null
+          chatLog(`credentials: 采用 ${c.label}（三件套）`)
+          return
+        }
+
+        const sts = new StsProvider({ ak: c.key.ak, sk: c.key.sk })
+        const creds = await sts.credentials()
+        ctx.loaded = c
+        ctx.sts = sts
+        ctx.client = new MadaoClient({ credentials: creds, gateway: opts.gateway })
+        ctx.lastCreds = creds
+        ctx.loadError = null
+        chatLog(`credentials: 采用 ${c.label}（已换 STS）`)
+        return
+      } catch (e) {
+        const msg = String((e as Error)?.message ?? e).slice(0, 200)
+        failures.push(`${c.label} → ${msg}`)
+        chatLog(`credentials: 跳过 ${c.label}（${msg}）`)
+      }
+    }
+
+    throw new Error(`所有凭证来源都不可用：\n${failures.map((f) => `  ${f}`).join('\n')}`)
+  } catch (err) {
+    ctx.client = null
+    ctx.loaded = null
+    ctx.loadError = err instanceof Error ? err.message : String(err)
+  }
+}
+
 export async function startServer(opts: ServerOptions = {}): Promise<RunningServer> {
   const port = opts.port ?? 8765
   const host = opts.host ?? '127.0.0.1'
@@ -204,60 +296,11 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
     creditRetryAt: 0,
     stsFailures: 0,
     stsRetryAt: 0,
+    credFailures: 0,
+    credRetryAt: 0,
   }
 
-  try {
-    // 按优先级列出所有候选来源，逐个验证，用第一个**真能连上**的。
-    // 只看"文件存在"是不够的：AK 被停用后文件还在、格式也对，
-    // 但换 STS 会一直 0301，用户就会被卡在一个用不了的来源上。
-    // 老用户升级后自动把明文凭证换成 DPAPI 密文，无需手动操作
-    if (await migratePlaintextToEncrypted()) {
-      chatLog('credentials: 已把明文凭证迁移为 DPAPI 加密')
-    }
-
-    const candidates = await candidateCredentials(opts.credentialPath)
-    if (candidates.length === 0) {
-      throw new Error('未找到任何可用凭证来源（环境变量 / 凭证文件 / 码道登录态）')
-    }
-
-    const failures: string[] = []
-    for (const c of candidates) {
-      try {
-        if (c.key.securityToken) {
-          // 已有三件套：用它建 client，并做一次轻量验证（协商会话密钥）
-          const probe = new MadaoClient({
-            credentials: { ak: c.key.ak, sk: c.key.sk, securityToken: c.key.securityToken },
-            gateway: opts.gateway,
-          })
-          await probe.ensureSessionKey()
-          ctx.loaded = c
-          ctx.client = probe
-          chatLog(`credentials: 采用 ${c.label}（三件套）`)
-          break
-        }
-
-        // 只有 AK/SK：换一次 STS，成功才算这个来源可用
-        const sts = new StsProvider({ ak: c.key.ak, sk: c.key.sk })
-        const creds = await sts.credentials()
-        ctx.loaded = c
-        ctx.sts = sts
-        ctx.client = new MadaoClient({ credentials: creds, gateway: opts.gateway })
-        ctx.lastCreds = creds
-        chatLog(`credentials: 采用 ${c.label}（已换 STS）`)
-        break
-      } catch (e) {
-        const msg = String((e as Error)?.message ?? e).slice(0, 200)
-        failures.push(`${c.label} → ${msg}`)
-        chatLog(`credentials: 跳过 ${c.label}（${msg}）`)
-      }
-    }
-
-    if (!ctx.client) {
-      throw new Error(`所有凭证来源都不可用：\n${failures.map((f) => `  ${f}`).join('\n')}`)
-    }
-  } catch (err) {
-    ctx.loadError = err instanceof Error ? err.message : String(err)
-  }
+  await loadClientInto(ctx, opts)
 
   const server = createServer((req, res) => {
     handle(req, res, ctx).catch((err) => {
@@ -1386,6 +1429,11 @@ export async function accountInfo(ctx: Ctx): Promise<unknown> {
  * 每步单独记结果，方便看出卡在哪。
  */
 async function runSelfTest(ctx: Ctx): Promise<unknown> {
+  // 自检本来就是为了「搞不定时点一下试试」，所以先给一次重新加载的机会，
+  // 而不是看到「未加载」就直接返回 —— 那会让用户在断网恢复后仍然点不动。
+  if (!ctx.loaded) {
+    await loadClientInto(ctx)
+  }
   if (!ctx.loaded) return { ok: false, steps: [{ name: '凭证', ok: false, detail: ctx.loadError ?? '未加载' }] }
 
   const steps: Array<{ name: string; ok: boolean; detail?: string; ms?: number }> = []
