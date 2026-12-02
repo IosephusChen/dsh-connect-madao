@@ -131,14 +131,22 @@ node lib/bin.js serve --port 8765
 
 ## 接口
 
+除 `/healthz` 外，所有接口都要求 `Authorization: Bearer bridge-local`（与写进 provider 的那个头一致，模型请求天然带着它）。带 `Origin` 的请求一律 403：桥接只服务本机引擎，不为任何网页提供 CORS。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/v1/chat/completions` | 对话，支持 `stream` |
 | GET | `/v1/models` | 当前网关模型清单（数量随上游动态变化，本机实测 9 个） |
-| GET | `/healthz` | 自检：凭证 / STS / 密钥协商 |
+| GET | `/healthz` | 存活与阶段；**无令牌时只回 `{ok, stage}`**，不暴露凭证、额度、模型数 |
 | GET / POST | `/diag/account`、`/diag/checkin` | 账号额度、签到状态 |
 | POST | `/diag/checkin`、`/diag/checkin/all` | 签今天的到 / 领取全部可领活动 |
 | GET / POST | `/settings` | 界面开关与自动签到状态（`composerChip` / `autoCheckin`） |
+
+手动调用时需要自己加头：
+
+```bash
+curl -H 'Authorization: Bearer bridge-local' http://127.0.0.1:8765/diag/credit
+```
 
 ---
 
@@ -162,6 +170,9 @@ src/
   auto-checkin.ts 自动签到调度器（默认关闭、每分钟 tick、15 分钟节流）
   provider-profile.ts 模型渠道经 ConfigEditor 运行时合并（保留其它 provider）
   remote-bridge.ts 远程/同源转发（connection.fetch.register，白名单固定路由）
+  bridge-auth.ts  桥接访问控制（拒绝 Origin、Bearer 令牌、healthz 最小信息）
+  models-cache.ts 模型清单本地缓存（网关不可达时用上次成功的清单）
+  retry.ts        指数退避与重投（额度失败退避、provider 写入撞 HMR 事务后重投）
   server.ts       OpenAI 兼容 HTTP 服务（含 /diag/*、/settings、/v1/*）
   bin.ts          CLI：serve / doctor / models
   client/

@@ -2,6 +2,56 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 未发布 — 桥接加固与稳定性
+
+吸收自 `dshgo-connect-madao@0.2.2` 的若干实测结论。这些改动不改变任何用户可见的
+功能入口，改的是「会不会出事」和「出事后能不能查」。
+
+### 安全
+
+- **桥接不再对任意 `Origin` 放行**。此前 `Access-Control-Allow-Origin` 回
+  `<请求里的 Origin>`，理由是「只监听 127.0.0.1」。但 127.0.0.1 只挡住外网，
+  挡不住用户浏览器里的其它网页：任何站点都能跨源读 `/diag/credit`（含 AK/SK
+  掩码）、通过 `/diag/credentials` 覆写凭证。现在带 `Origin` 一律 403，且不再
+  发任何 CORS 放行头；插件自己的界面走同源转发，不需要 CORS。
+- **除 `/healthz` 外全部要求 `Authorization: Bearer bridge-local`**。这个值与
+  写进 llm-pi-ai provider 的头相同，所以模型请求天然带着它，用户无感知；手敲
+  `curl` 时需要显式加头。
+- **未鉴权的 `/healthz` 只回 `{ok, stage}`**，不再泄露 AK/SK 掩码、STS 到期、
+  模型数量与签到状态。
+- 访问控制集中到 `bridge-auth.ts` 的 `decideRequest()` 纯函数，新增路由不会
+  因为忘了写鉴权而漏掉。
+
+### 修复
+
+- **点「停止」不再继续烧 token**。`chatStream()` 此前不接受 `AbortSignal`，
+  客户端断开只关掉本机连接，上游 SSE 仍在生成。现在客户端断开即 abort 上游。
+- **上游报错后不再补 `finish:'stop'` + `[DONE]`**。以前错误帧发完仍会照常收尾，
+  于是半截回答在只看 `finish_reason` 的客户端里显示成「正常完成」，一次失败的
+  对话被记成成功。现在发完错误帧直接结束。
+- **换账号会清掉旧状态**。AK 变了（或凭证来源从 env 切到文件）时，清空额度
+  缓存、额度/STS 退避计数与「上次签到领到多少」—— 以前界面会挂着上一个账号的
+  余额，看着像新账号还有钱。
+- **模型清单落盘缓存**（`models-cache.json`）。网关不可达时用上次成功同步的
+  清单，而不是退回写死在源码里的旧兜底表 —— 后者会让 provider 里的模型 id
+  对不上，选择器里全是点了不响的模型。缓存里的 `maxOutput` 一律收敛到 32768。
+
+### 其它
+
+- **额度查询失败退避**（30s → 60s → … → 5min）：面板连点「刷新额度」不再
+  变成连打网关；退避窗口内返回上一次的结果并标明已过期。日志只在第 1 次和
+  每 10 次记录，一次网关抖动不会刷满 `chat.log`。
+- **STS 续期失败退避**（2s → … → 60s）：抖动期间不再每个聊天请求都先白等一轮
+  IAM 超时。
+- **provider 写入撞上 HMR 事务时自动重投**（2s → 4s → … 最多 5 次）。这是
+  「装完/升级完模型不出现、重启一次才出现」的根因：插件在 HMR 事务里被 apply，
+  此时调 ConfigEditor 抛 `HMR transactions cannot be nested`，而写入只在
+  `apply()` 跑一次、没有重试。结构性错误（没有 configEditor、被更高层 patch
+  覆盖）不重投。
+- 单测 129 → 161 项，新增 `bridge-auth` / `models-cache` / `retry` /
+  `chat-stream` / `account-and-credit` 五组。每条修复都做了反向验证：去掉修复
+  后对应用例必须变红。
+
 ## 0.10.0 — 2026-12-01
 
 本版功能来自 **[@KaenFelix](https://github.com/KaenFelix)** 的

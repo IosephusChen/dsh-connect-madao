@@ -25,6 +25,8 @@ import { evaluateExpiry } from './credit-expiry.ts'
 import { claimAllCheckins, claimCheckin, queryCheckin, type CheckinState } from './checkin.ts'
 import { chatLog, logDir } from './protocol/log.ts'
 import { patchSettings, readSettings } from './settings.ts'
+import { decideRequest } from './bridge-auth.ts'
+import { backoffDelayMs, shouldLogFailure } from './retry.ts'
 import type { AutoCheckinScheduler } from './auto-checkin.ts'
 
 export { chatLog }
@@ -65,6 +67,33 @@ interface Ctx {
   lastCreds?: unknown
   /** 自动签到调度器（由 index.ts 在桥接起来后挂上并启动） */
   autoCheckin?: AutoCheckinScheduler
+  /**
+   * 额度查询的退避状态。
+   *
+   * 面板上「刷新额度」每点一次就打一次网关，网关抖动时会被连点放大。
+   * 连续失败后按指数退避，成功一次清零。
+   */
+  creditFailures: number
+  creditRetryAt: number
+  /**
+   * STS 续期失败的重连退避。
+   *
+   * 踩过的坑：网关/IAM 抖动时 `ensureFreshClient` 会一直失败，而它每条聊天
+   * 请求前都跑一遍 —— 抖动期间每个请求都先白等一轮 IAM 超时。退避后只按
+   * 2s→…→60s 的间隔去试，其余请求直接用手上这份（可能刚过期的）凭证先打，
+   * 让网关自己判，比逐个请求卡在 IAM 上更快。
+   */
+  stsFailures: number
+  stsRetryAt: number
+  /** 最近一次成功读到的额度。退避窗口内直接回它，并标明已过期多久。 */
+  creditStale?: CreditInfo & { staleMs: number; cachedAt?: number }
+  /**
+   * 已同步给 provider 的账号指纹（AK 前 8 位 + 来源）。
+   *
+   * 换了账号就必须清掉额度/签到/退避记录 —— 否则界面上会挂着上一个人的余额，
+   * 看起来像是新账号还有钱。AK 变了但数字没变是最难发现的那种错。
+   */
+  syncedAccount?: string
 }
 
 /**
@@ -77,19 +106,67 @@ interface Ctx {
  * StsProvider.get() 自带缓存与提前 10 分钟续期，未过期时返回**同一个引用**，
  * 所以这里用引用比较判断是否需要重建客户端 —— 成本几乎为零。
  */
+/**
+ * 账号指纹：AK 前 8 位 + 来源。
+ *
+ * 只看 AK 就够了 —— 同一个 AK 后面挂的永远是一个账号。加上来源是为了让
+ * 「同一份 AK 从环境变量切到文件」这种无害变化也被当成同一账号，避免白清。
+ */
+export function accountFingerprint(loaded: LoadResult): string {
+  const ak = String(loaded.key.ak ?? '').slice(0, 8)
+  return `${loaded.source}:${ak}`
+}
+
+/**
+ * 账号变了就清掉与账号绑定的旧状态。
+ *
+ * 踩过的坑：换账号后，界面上的额度、签到结果、失败计数全都留着上一个账号的，
+ * 看起来很像是「新账号里还有钱」—— 这种错不但难看，还会让人误判额度够不够。
+ */
+export function resetAccountState(ctx: Ctx, loaded: LoadResult): void {
+  const next = accountFingerprint(loaded)
+  const previous = ctx.syncedAccount
+  ctx.syncedAccount = next
+  // 首次同步（previous 为空）不算换账号：那只是刚启动。
+  if (previous === undefined || previous === next) return
+  ctx.creditFailures = 0
+  ctx.creditRetryAt = 0
+  ctx.creditStale = undefined
+  ctx.stsFailures = 0
+  ctx.stsRetryAt = 0
+  ctx.autoCheckin?.resetAccount()
+  chatLog(`account changed (${previous} → ${next})：已清空额度/签到缓存`)
+}
+
 async function ensureFreshClient(ctx: Ctx): Promise<void> {
-  if (!ctx.sts || !ctx.loaded) return
+  if (!ctx.loaded) return
+  // 账号判断放在最前面：即使不需要换 STS（例如直接用三件套），也可能换了账号。
+  resetAccountState(ctx, ctx.loaded)
+  if (!ctx.sts) return
   // 直接用登录态三件套时无法续期，只能等它过期
   if (ctx.loaded.key.securityToken) return
+  // 上一轮续期刚失败、还没到重试时间：先用手上这份凭证打，
+  // 让网关判（它自己会报 0602），不要每个请求都堵在 IAM 超时上。
+  if (Date.now() < ctx.stsRetryAt) return
   try {
     const creds = await ctx.sts.get()
+    ctx.stsFailures = 0
+    ctx.stsRetryAt = 0
     if (ctx.lastCreds !== creds) {
       ctx.client = new MadaoClient({ credentials: creds })
       ctx.lastCreds = creds
       chatLog('client rebuilt with refreshed STS')
     }
   } catch (e) {
-    chatLog(`STS refresh failed: ${String((e as Error)?.message ?? e).slice(0, 160)}`)
+    ctx.stsFailures += 1
+    const delay = backoffDelayMs(ctx.stsFailures, 2_000, 60_000)
+    ctx.stsRetryAt = Date.now() + delay
+    // 持续失败时只在第 1 次和每 10 次记一行 —— 否则一次网关抖动能刷满整个日志。
+    if (shouldLogFailure(ctx.stsFailures)) {
+      chatLog(
+        `STS refresh failed (${ctx.stsFailures} 次，退避 ${Math.round(delay / 1000)}s)：${String((e as Error)?.message ?? e).slice(0, 160)}`,
+      )
+    }
   }
 }
 
@@ -108,7 +185,17 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   const port = opts.port ?? 8765
   const host = opts.host ?? '127.0.0.1'
 
-  const ctx: Ctx = { client: null, sts: null, loaded: null, loadError: null, models: opts.models ?? FALLBACK_MODELS }
+  const ctx: Ctx = {
+    client: null,
+    sts: null,
+    loaded: null,
+    loadError: null,
+    models: opts.models ?? FALLBACK_MODELS,
+    creditFailures: 0,
+    creditRetryAt: 0,
+    stsFailures: 0,
+    stsRetryAt: 0,
+  }
 
   try {
     // 按优先级列出所有候选来源，逐个验证，用第一个**真能连上**的。
@@ -196,20 +283,28 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
 async function handle(req: IncomingMessage, res: ServerResponse, ctx: Ctx): Promise<void> {
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`)
 
-  // DSH 的 GUI 跑在另一个端口（如 55211），前端组件要访问本桥接服务必须跨源。
-  // 只监听 127.0.0.1，所以放开本地来源是安全的。
-  res.setHeader('Access-Control-Allow-Origin', req.headers.origin ?? '*')
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
-  res.setHeader('Access-Control-Max-Age', '600')
-  if (req.method === 'OPTIONS') {
+  // 访问控制集中在一处判定，避免「加了个新路由忘了鉴权」。
+  //
+  // 以前这里回 `Access-Control-Allow-Origin: <任意 Origin>`，理由是「只监听
+  // 127.0.0.1 所以安全」。但 127.0.0.1 只挡住了外网，挡不住**用户浏览器里
+  // 的其它网页** —— 任何站点都能跨源读走 /diag/credit 里的 AK/SK 掩码、
+  // 通过 /diag/credentials 覆写凭证。插件自己的界面走 DSH 同源转发
+  // （remote-bridge.ts），根本不需要 CORS，所以这里直接关死。
+  const decision = decideRequest(req.method, url.pathname, {
+    ...(typeof req.headers.origin === 'string' ? { origin: req.headers.origin } : {}),
+    ...(typeof req.headers.authorization === 'string' ? { authorization: req.headers.authorization } : {}),
+  })
+  if (decision.kind === 'reject') {
+    return json(res, decision.status, { error: { message: decision.message, type: decision.type } })
+  }
+  if (decision.kind === 'preflight') {
+    // 没有 CORS 放行头，预检只能是「不允许」。
     res.writeHead(204)
     res.end()
     return
   }
-
-  if (req.method === 'GET' && url.pathname === '/healthz') {
-    return json(res, 200, await healthz(ctx))
+  if (decision.kind === 'healthz') {
+    return json(res, 200, await healthz(ctx, { minimal: decision.minimal }))
   }
 
   // 界面设置：输入框胶囊显隐、自动签到开关。
@@ -352,6 +447,9 @@ async function handle(req: IncomingMessage, res: ServerResponse, ctx: Ctx): Prom
     // 立即用新凭证重建客户端，不重启也生效
     try {
       const reloaded = await loadCredentials()
+      // 用户在这里手填 AK/SK 时，多半就是换账号 —— 必须在换之前把旧账号的
+      // 额度/签到记录清掉，否则界面会挂着上一个人的余额。
+      resetAccountState(ctx, reloaded)
       ctx.loaded = reloaded
       ctx.loadError = null
       if (reloaded.key.securityToken) {
@@ -441,7 +539,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, ctx: Ctx): Prom
     } catch {
       return json(res, 400, { error: { message: '请求体不是合法 JSON', type: 'invalid_request_error' } })
     }
-    return chatCompletion(res, ctx.client, body, ctx.models)
+    return chatCompletion(res, req, ctx.client, body, ctx.models)
   }
 
   json(res, 404, { error: { message: `未知路径 ${url.pathname}`, type: 'not_found' } })
@@ -581,7 +679,13 @@ function normalizeRequest(body: ChatRequestBody, models: ModelInfo[]): ChatReque
   return out
 }
 
-async function chatCompletion(res: ServerResponse, client: MadaoClient, rawBody: ChatRequestBody, ctxModels: ModelInfo[]): Promise<void> {
+export async function chatCompletion(
+  res: ServerResponse,
+  req: IncomingMessage,
+  client: MadaoClient,
+  rawBody: ChatRequestBody,
+  ctxModels: ModelInfo[],
+): Promise<void> {
   // 桥接只转发文本。带上图片就明确拒绝，避免 flattenContent 静默吃掉。
   // 图片（image_url）现在是支持的：网关实测能真正看到图。
   // 只有音频、file 这类网关不认的 part 才拒绝，避免静默丢内容。
@@ -773,9 +877,44 @@ async function chatCompletion(res: ServerResponse, client: MadaoClient, rawBody:
     void client.heartbeat('idle')
   }
 
-  const up = await client.chatStream(upstreamBody)
+  // 上游取消链路：客户端一断开就 abort，网关那边的生成随之中断。
+  //
+  // 踩过的坑：以前 chatStream() 根本不接受 signal，DSH 里点「停止」只是把
+  // 本机这条 HTTP 连接关掉，上游 SSE 仍在继续生成 —— token 照烧，额度照扣，
+  // 用户以为停了。`req` 的 close 在 HTTP/1.1 下既覆盖正常结束也覆盖断开，
+  // 所以用 `aborted` 位区分，只有真断开才 abort。
+  const upstreamAbort = new AbortController()
+  let clientGone = false
+  const onClientClose = () => {
+    if (!res.writableEnded) {
+      clientGone = true
+      upstreamAbort.abort()
+    }
+  }
+  req.on('close', onClientClose)
+
+  let up: ReadableStream<Uint8Array>
+  try {
+    up = await client.chatStream(upstreamBody, {}, upstreamAbort.signal)
+  } catch (err) {
+    req.off('close', onClientClose)
+    markIdle()
+    if (upstreamAbort.signal.aborted) {
+      chatLog(`chat aborted before upstream stream model=${model}`)
+      if (!res.headersSent) res.end()
+      return
+    }
+    throw err
+  }
   const reader = up.getReader()
   const decoder = new TextDecoder()
+  /** 关闭读端：取消上游读、解除事件监听，保证无论走哪条分支都只做一次。 */
+  const releaseUpstream = async () => {
+    req.off('close', onClientClose)
+    try {
+      await reader.cancel()
+    } catch {}
+  }
 
   /** 逐事件解析上游流。 */
   async function* events(): AsyncGenerator<ReturnType<typeof parseUpstreamEvent>> {
@@ -827,6 +966,7 @@ async function chatCompletion(res: ServerResponse, client: MadaoClient, rawBody:
       // 不识别它就只能看到"有结束信号但没内容"，上层报 EMPTY_RESPONSE。
       if (ev.error) {
         chatLog(`chat UPSTREAM_ERROR model=${model} code=${ev.error.code} msg=${ev.error.message.slice(0, 200)}`)
+        await releaseUpstream()
         markIdle()
         return json(res, 400, {
           error: { message: `${ev.error.message}（${ev.error.code}）`, type: 'upstream_error', code: ev.error.code },
@@ -835,6 +975,7 @@ async function chatCompletion(res: ServerResponse, client: MadaoClient, rawBody:
       if (ev.finish) finish = ev.finish
       if (ev.usage) usage = ev.usage
     }
+    await releaseUpstream()
     chatLog(
       `chat done model=${model} content_len=${text.length} reasoning_len=${reasoning.length}` +
         ` tool_calls=${mergedCalls.length} cached=${(usage as any)?.prompt_tokens_details?.cached_tokens ?? 0}/${usage?.prompt_tokens ?? 0} finish=${finish ?? 'stop'}` +
@@ -881,8 +1022,11 @@ async function chatCompletion(res: ServerResponse, client: MadaoClient, rawBody:
   let toolCallEvents = 0
   /** 上游以 error_code 帧报的错（如内容审核拦截），非空表示本轮失败 */
   let upstreamErrorMessage = ''
+  /** 本机这一侧是否还能写（客户端断开后就不能写了） */
+  const writable = () => !clientGone && !res.writableEnded
   try {
     for await (const ev of events()) {
+      if (!writable()) break
       if (ev.reasoning) {
         reasoningChars += ev.reasoning.length
         reasoningEvents++
@@ -917,8 +1061,33 @@ async function chatCompletion(res: ServerResponse, client: MadaoClient, rawBody:
       if (ev.usage) usage = ev.usage
     }
   } catch (err) {
-    res.write(sseLine({ error: { message: String((err as Error)?.message ?? err), type: 'upstream_error' } }))
+    if (!upstreamAbort.signal.aborted && writable()) {
+      res.write(sseLine({ error: { message: String((err as Error)?.message ?? err), type: 'upstream_error' } }))
+    }
     chatLog(`chat stream ERROR model=${model} ${String((err as Error)?.message ?? err).slice(0, 160)}`)
+  }
+
+  await releaseUpstream()
+
+  // 客户端已经走了：不要补收尾帧，也不要把这轮记成正常结束。
+  if (clientGone) {
+    chatLog(`chat stream CLIENT_GONE model=${model} content=${contentChars}(${textEvents}段) — 上游已取消`)
+    markIdle()
+    return
+  }
+
+  // 上游报过错：错误帧已经发出去，这里**直接结束**。
+  //
+  // 以前这条路径会继续补 `finish:'stop'` + `[DONE]`，于是半截回答在只看
+  // finish_reason 的客户端里显示成「正常完成」—— 一次失败的对话被记成成功，
+  // 用户还以为模型答完了。带上 error 帧一起看才是真话。
+  if (upstreamErrorMessage) {
+    chatLog(
+      `chat stream FAILED model=${model} content=${contentChars}(${textEvents}段) — 错误帧后不再补 finish/DONE`,
+    )
+    res.end()
+    markIdle()
+    return
   }
 
   if (usage) {
@@ -947,9 +1116,20 @@ async function chatCompletion(res: ServerResponse, client: MadaoClient, rawBody:
   markIdle()
 }
 
-async function healthz(ctx: Ctx): Promise<unknown> {
+/**
+ * 自检信息。
+ *
+ * @param options.minimal 未带令牌时只回答存活与阶段，不暴露额度/AK/签到。
+ *   浏览器或本机其它进程能在不知道令牌的前提下探测到的东西，仅此而已。
+ */
+async function healthz(ctx: Ctx, options: { minimal?: boolean } = {}): Promise<unknown> {
   if (!ctx.loaded || !ctx.client) {
-    return { ok: false, stage: 'credentials', error: ctx.loadError }
+    const stage = ctx.loadError ? 'credentials' : 'starting'
+    return options.minimal ? { ok: false, stage } : { ok: false, stage, error: ctx.loadError }
+  }
+  if (options.minimal) {
+    // 不调 ensureSessionKey：它会产生一次网络往返，未鉴权的探针不该触发。
+    return { ok: true, stage: 'ready' }
   }
   const masked = maskKey(ctx.loaded.key.ak, ctx.loaded.key.sk)
   try {
@@ -1025,8 +1205,7 @@ export function pickExpiring(list: any[]): number {
 }
 
 /** 读积分额度。失败返回 null，不影响其它诊断项。 */
-async function queryCredit(client: MadaoClient): Promise<CreditInfo | null> {
-  try {
+async function queryCredit(client: MadaoClient): Promise<CreditInfo | null> {  try {
     const r = (await client.getJson('/snap-manager/v1/statistics/plugin')) as {
       metrics?: any[]
       start_date?: unknown
@@ -1057,10 +1236,56 @@ async function queryCredit(client: MadaoClient): Promise<CreditInfo | null> {
   }
 }
 
+/** 额度接口失败后的退避上限（5 分钟）与基数（30 秒）。 */
+const CREDIT_BACKOFF_BASE_MS = 30_000
+const CREDIT_BACKOFF_MAX_MS = 5 * 60_000
+
+/**
+ * 带退避的额度读取。
+ *
+ * 面板上的「刷新额度」是用户手点的，连点几下不该变成连打网关；网关抖动时
+ * 更不该每次重试都完整走一遍 IAM → 网关。失败按 30s→…→5min 退避，窗口内
+ * 直接返回上一次的成功结果并标记 `staleMs`，界面就能显示「上次：xx（3 分钟前）」。
+ *
+ * 成功一次立刻清零：这个退避只用来压住连续失败，不是限流器。
+ */
+export async function queryCreditThrottled(ctx: Ctx, client: MadaoClient, force = false): Promise<unknown> {
+  const now = Date.now()
+  if (!force && now < ctx.creditRetryAt) {
+    // 退避窗口内：有旧值就给旧值，没有就明说「正在退避」。
+    if (ctx.creditStale) {
+      return {
+        ...ctx.creditStale,
+        staleMs: now - (ctx.creditStale.cachedAt ?? now),
+        creditError: `额度接口暂时不可用，这是上一次的结果（已退避 ${Math.ceil((ctx.creditRetryAt - now) / 1000)}s）`,
+      }
+    }
+    return { creditError: `额度接口暂时不可用，${Math.ceil((ctx.creditRetryAt - now) / 1000)}s 后重试` }
+  }
+  const credit = await queryCredit(client)
+  if (credit) {
+    ctx.creditFailures = 0
+    ctx.creditRetryAt = 0
+    ctx.creditStale = { ...credit, cachedAt: Date.now(), staleMs: 0 } as CreditInfo & { staleMs: number; cachedAt: number }
+    return credit
+  }
+  ctx.creditFailures += 1
+  const delay = backoffDelayMs(ctx.creditFailures, CREDIT_BACKOFF_BASE_MS, CREDIT_BACKOFF_MAX_MS)
+  ctx.creditRetryAt = Date.now() + delay
+  // 只在第一次与每 10 次记一行：持续失败时把日志留给真正有用的信息。
+  if (shouldLogFailure(ctx.creditFailures)) {
+    chatLog(`credit query failed (${ctx.creditFailures} 次，退避 ${Math.round(delay / 1000)}s)`)
+  }
+  return ctx.creditStale
+    ? { ...ctx.creditStale, creditError: '额度接口暂时不可用，这是上一次的结果' }
+    : { creditError: '额度接口暂时不可用' }
+}
+
 /**
  * 账号与额度详情。给输入框的「码道」浮层用。
  *
- * 额度每次都现查（有缓存副作用就不叫"刷新额度"了）。
+ * 额度默认现查，但失败会退避（见 queryCreditThrottled）；`force` 由面板上
+ * 显式的「刷新额度」按钮传，跳过退避但不清零失败计数。
  */
 async function accountInfo(ctx: Ctx): Promise<unknown> {
   if (!ctx.loaded || !ctx.client) {
@@ -1101,13 +1326,16 @@ async function accountInfo(ctx: Ctx): Promise<unknown> {
     base.sts = stsExpiry ? { expiresAt: new Date(stsExpiry).toISOString(), ttlSec: Math.round((stsExpiry - Date.now()) / 1000) } : 'provided'
     base.sessionKey = { keyId: key.keyId, ttlSec: Math.round((key.expiresAt - Date.now()) / 1000) }
 
-    const credit = await queryCredit(ctx.client)
+    const credit = await queryCreditThrottled(ctx, ctx.client)
     if (credit) {
       base.credit = credit
       // 到期预警：expiringAmount 是上游给的「即将到期」数量，
       // 这个字段以前完全没被读，导致积分悄悄清零都没人知道。
-      const notice = evaluateExpiry(credit)
-      if (notice.level !== 'none') base.creditExpiry = notice
+      // 退避期间的旧值不带完整字段，所以只在有 remain 时才判断。
+      if (typeof (credit as CreditInfo).remain === 'number') {
+        const notice = evaluateExpiry(credit as CreditInfo)
+        if (notice.level !== 'none') base.creditExpiry = notice
+      }
     }
 
     // 角色信息拿不到也无所谓，纯展示
@@ -1157,6 +1385,7 @@ async function runSelfTest(ctx: Ctx): Promise<unknown> {
       reloaded = await loadCredentials()
     } catch {}
     if (reloaded) {
+      resetAccountState(ctx, reloaded)
       ctx.loaded = reloaded
       ctx.loadError = null
       if (!reloaded.key.securityToken && !ctx.sts) {

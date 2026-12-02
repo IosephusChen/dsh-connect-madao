@@ -75,6 +75,14 @@ export interface AutoCheckinScheduler {
   start(): void
   /** 停止定时并标记已释放。 */
   dispose(): void
+  /**
+   * 账号变了：丢弃「上次领到多少」这类与账号绑定的记录。
+   *
+   * 不清 `runs`/`claims`（那是这台机器累计跑了几轮），但把上一轮的
+   * 「已签到，+100 积分」清掉 —— 换个账号还挂着上一个账号的签到结果，
+   * 与额度串账是同一类错。
+   */
+  resetAccount(): void
 }
 
 export function createAutoCheckinScheduler(host: AutoCheckinHost): AutoCheckinScheduler {
@@ -163,6 +171,16 @@ export function createAutoCheckinScheduler(host: AutoCheckinHost): AutoCheckinSc
       disposed = true
       if (timer !== null) clearInterval(timer)
       timer = null
+    },
+    resetAccount() {
+      host.state.lastRunAt = null
+      host.state.lastResultAt = null
+      host.state.lastResult = null
+      host.state.lastMessage = null
+      host.state.lastAmount = null
+      // 让下一轮立刻跑：换了账号，签到状态必须重新问一遍。
+      wasEnabled = false
+      lastAttemptAt = 0
     },
   }
 }
