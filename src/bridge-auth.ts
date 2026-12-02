@@ -64,7 +64,9 @@ export function decideRequest(
   if (hasOrigin) {
     return { kind: 'reject', status: 403, message: '浏览器来源不允许访问本机桥', type: 'forbidden_origin' }
   }
-  if (method === 'OPTIONS' && !authorized) return { kind: 'preflight' }
+  // 预检一律 204：带了令牌也不该往下走（下面没有 OPTIONS 分支，会掉进 404）。
+  // 浏览器预检本来就不带 Authorization，这里只是把两种情形收敛到同一行为。
+  if (method === 'OPTIONS') return { kind: 'preflight' }
   if (method === 'GET' && pathname === '/healthz') return { kind: 'healthz', minimal: !authorized }
   if (!authorized) {
     return { kind: 'reject', status: 401, message: `需要 Authorization: ${BRIDGE_AUTH_HEADER}`, type: 'unauthorized' }

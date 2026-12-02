@@ -94,6 +94,22 @@ interface Ctx {
    */
   credFailures: number
   credRetryAt: number
+  /**
+   * 正在进行的凭证加载。
+   *
+   * 没有它就会有一类很难复现的错：凭证未加载时多个请求同时进来，各自都看到
+   * `credRetryAt` 还是 0，于是一起去换 STS —— 既浪费 IAM 配额，又可能交错：
+   * A 成功建立了 client，B 随后失败并把 `ctx.client` 清成 null，刚恢复的连接
+   * 被并发的失败者打回原点。并发时复用同一个 Promise。
+   */
+  credLoading?: Promise<void>
+  /**
+   * 凭证加载实现，默认 `loadClientInto`。
+   *
+   * 只为测试注入：并发、失败不清空这类路径要精确数「调用了几次」，
+   * 而真实实现会去连 IAM，结果随网络状态变化，测不稳。
+   */
+  credLoader?: (ctx: Ctx, opts?: { gateway?: string; credentialPath?: string }) => Promise<void>
   /** 最近一次成功读到的额度。退避窗口内直接回它，并标明已过期多久。 */
   creditStale?: CreditInfo & { staleMs: number; cachedAt?: number }
   /**
@@ -161,8 +177,17 @@ async function ensureFreshClient(ctx: Ctx): Promise<void> {
   // 而不是一直返回 —— 否则一次冷启动时的网络故障会让插件永久不可用。
   if (!ctx.loaded) {
     if (Date.now() < ctx.credRetryAt) return
+    // 已经有一次加载在路上：等它的结果，不要再发一次。
+    if (ctx.credLoading) {
+      await ctx.credLoading
+      return
+    }
     ctx.credFailures += 1
-    await loadClientInto(ctx)
+    const loading = (ctx.credLoader ?? loadClientInto)(ctx).finally(() => {
+      ctx.credLoading = undefined
+    })
+    ctx.credLoading = loading
+    await loading
     if (ctx.loaded) {
       ctx.credFailures = 0
       ctx.credRetryAt = 0
@@ -228,7 +253,7 @@ export async function borrowClient(ctx: Ctx): Promise<MadaoClient | null> {
  * `ensureFreshClient()` 第一行 `if (!ctx.loaded) return` 直接返回 ——
  * 插件永久停在「所有凭证来源都不可用」，直到重启。实测就是这么卡了 8 小时。
  */
-async function loadClientInto(
+export async function loadClientInto(
   ctx: Ctx,
   opts: { gateway?: string; credentialPath?: string } = {},
 ): Promise<void> {
@@ -276,8 +301,11 @@ async function loadClientInto(
 
     throw new Error(`所有凭证来源都不可用：\n${failures.map((f) => `  ${f}`).join('\n')}`)
   } catch (err) {
-    ctx.client = null
-    ctx.loaded = null
+    // 只在真的没加载上时才清空：并发场景下可能已经有别的调用 succeed 了，
+    // 把它的结果清掉会让刚恢复的桥接立刻又不可用。
+    if (!ctx.client) {
+      ctx.loaded = null
+    }
     ctx.loadError = err instanceof Error ? err.message : String(err)
   }
 }
@@ -377,8 +405,11 @@ async function handle(req: IncomingMessage, res: ServerResponse, ctx: Ctx): Prom
     }
     let payload: any = {}
     try {
-      payload = JSON.parse(await readBody(req))
-    } catch {
+      payload = JSON.parse(await readBody(req, BODY_LIMITS.settings))
+    } catch (err) {
+      if (err instanceof BodyTooLarge) {
+        return json(res, 413, { error: { message: err.message, type: 'request_too_large' } })
+      }
       return json(res, 400, { error: { message: '请求体不是合法 JSON' } })
     }
     const patch: { composerChip?: boolean; autoCheckin?: boolean } = {}
@@ -407,7 +438,9 @@ async function handle(req: IncomingMessage, res: ServerResponse, ctx: Ctx): Prom
 
   // 浮层用：账号 + 额度（额度每次现查）
   if (req.method === 'GET' && (url.pathname === '/diag/account' || url.pathname === '/diag/credit')) {
-    return json(res, 200, await accountInfo(ctx))
+    // `/diag/account` 是输入框胶囊每 60 秒的轮询 —— 必须走退避，不能连点网关；
+    // `/diag/credit` 是用户主动「刷新额度」，跳过退避。
+    return json(res, 200, await accountInfo(ctx, { force: url.pathname === '/diag/credit' }))
   }
 
   // 「测试」按钮：STS → 协商 → 模型 → 额度 全链路自检。
@@ -469,8 +502,11 @@ async function handle(req: IncomingMessage, res: ServerResponse, ctx: Ctx): Prom
   if (req.method === 'POST' && url.pathname === '/diag/credentials') {
     let payload: any = {}
     try {
-      payload = JSON.parse(await readBody(req))
-    } catch {
+      payload = JSON.parse(await readBody(req, BODY_LIMITS.credentials))
+    } catch (err) {
+      if (err instanceof BodyTooLarge) {
+        return json(res, 413, { error: { message: err.message, type: 'request_too_large' } })
+      }
       return json(res, 400, { error: { message: '请求体不是合法 JSON' } })
     }
     const ak = String(payload.ak ?? '').trim()
@@ -584,11 +620,16 @@ async function handle(req: IncomingMessage, res: ServerResponse, ctx: Ctx): Prom
         })
       }
     }
-    const raw = await readBody(req)
     let body: ChatRequestBody
     try {
-      body = JSON.parse(raw) as ChatRequestBody
-    } catch {
+      body = JSON.parse(await readBody(req, BODY_LIMITS.chat)) as ChatRequestBody
+    } catch (err) {
+      if (err instanceof BodyTooLarge) {
+        return json(res, 413, {
+          error: { message: err.message, type: 'request_too_large' },
+          // 连接里还有没读完的字节，不关掉会被当成下次请求的开头。
+        })
+      }
       return json(res, 400, { error: { message: '请求体不是合法 JSON', type: 'invalid_request_error' } })
     }
     return chatCompletion(res, req, ctx.client, body, ctx.models)
@@ -1344,7 +1385,7 @@ export async function queryCreditThrottled(ctx: Ctx, client: MadaoClient, force 
  * 额度默认现查，但失败会退避（见 queryCreditThrottled）；`force` 由面板上
  * 显式的「刷新额度」按钮传，跳过退避但不清零失败计数。
  */
-export async function accountInfo(ctx: Ctx): Promise<unknown> {
+export async function accountInfo(ctx: Ctx, options: { force?: boolean } = {}): Promise<unknown> {
   if (!ctx.loaded || !ctx.client) {
     return { ok: false, stage: 'credentials', error: ctx.loadError }
   }
@@ -1383,7 +1424,8 @@ export async function accountInfo(ctx: Ctx): Promise<unknown> {
     base.sts = stsExpiry ? { expiresAt: new Date(stsExpiry).toISOString(), ttlSec: Math.round((stsExpiry - Date.now()) / 1000) } : 'provided'
     base.sessionKey = { keyId: key.keyId, ttlSec: Math.round((key.expiresAt - Date.now()) / 1000) }
 
-    const credit = await queryCreditThrottled(ctx, ctx.client)
+    // force 由「刷新额度」这类主动操作传入：用户明确点了，就该跳过退避真去查一次。
+    const credit = await queryCreditThrottled(ctx, ctx.client, options.force === true)
     if (credit) {
       base.credit = credit
       // 到期预警：expiringAmount 是上游给的「即将到期」数量，
@@ -1514,17 +1556,75 @@ async function runSelfTest(ctx: Ctx): Promise<unknown> {
   return { ok, steps }
 }
 
-function readBody(req: IncomingMessage): Promise<string> {  return new Promise((resolve, reject) => {
+/** 请求体超限。单独成类，好让调用方区分「太大」和「不是合法 JSON」。 */
+class BodyTooLarge extends Error {
+  // 不用 TS 参数属性（`constructor(readonly limit)`）：Node 的
+  // `--experimental-strip-types` 是 strip-only 模式，不支持语法糖。
+  readonly limit: number
+  constructor(limit: number) {
+    super(`请求体超过上限 ${Math.round(limit / 1024)}KB`)
+    this.name = 'BodyTooLarge'
+    this.limit = limit
+  }
+}
+
+/** 各入口的请求体上限。聊天给足余量（9.5MB 的业务守卫在更上层），其它入口只该收小 JSON。 */
+const BODY_LIMITS = {
+  chat: 12 * 1024 * 1024,
+  settings: 64 * 1024,
+  credentials: 8 * 1024,
+} as const
+
+/**
+ * 读请求体，**边读边计数**，超限立刻停。
+ *
+ * 以前是无上限地把所有 chunk 攒进数组再 `Buffer.concat`：一个异常客户端
+ * （或 DSH 自己某次把巨长的会话整个发过来）会把整份内容先吃进内存，之后
+ * 那个 9.5MB 的业务守卫才基于序列化结果报错 —— 守卫来得太晚。
+ *
+ * 超限时 `req.destroy()` 是必要的：不销毁的话连接会停在半读状态，客户端
+ * 还在发，服务端已经不收了。
+ */
+function readBody(req: IncomingMessage, maxBytes: number): Promise<string> {
+  return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
-    req.on('data', (c) => chunks.push(Buffer.from(c)))
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-    req.on('error', reject)
+    let size = 0
+    let settled = false
+    const fail = (error: Error) => {
+      if (settled) return
+      settled = true
+      reject(error)
+    }
+    req.on('data', (c: Buffer) => {
+      if (settled) return
+      size += c.length
+      if (size > maxBytes) {
+        // 只停止接收，不销毁连接：先让调用方把 413 发出去，客户端才看得到
+        // 「太大了」而不是一个没头没脑的 ECONNRESET。剩下的字节由 413 响应
+        // 的 Connection: close 收尾。
+        req.pause()
+        fail(new BodyTooLarge(maxBytes))
+        return
+      }
+      chunks.push(Buffer.from(c))
+    })
+    req.on('end', () => {
+      if (settled) return
+      settled = true
+      resolve(Buffer.concat(chunks).toString('utf8'))
+    })
+    req.on('error', (error) => fail(error instanceof Error ? error : new Error(String(error))))
   })
 }
 
 function json(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload)
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) })
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    // 413 意味着请求体没读完：连接必须关掉，否则残留字节会被当成下一个请求。
+    ...(status === 413 ? { Connection: 'close' } : {}),
+  })
   res.end(body)
 }
 

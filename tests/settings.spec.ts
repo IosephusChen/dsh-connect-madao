@@ -12,11 +12,11 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { readSettings, patchSettings, normalizeSettings, settingsPath, DEFAULT_SETTINGS } from '../src/settings.ts'
+import { readSettings, patchSettings, normalizeSettings, settingsPath, DEFAULT_SETTINGS, writeSettings } from '../src/settings.ts'
 
 async function withHome(fn: (env: NodeJS.ProcessEnv) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), 'madao-settings-'))
@@ -67,5 +67,40 @@ test('patchSettings 只改传入字段，其余保持不变', async () => {
     s = await readSettings(env)
     assert.equal(s.composerChip, false)
     assert.equal(s.autoCheckin, true) // 上一项保住
+  })
+})
+
+test('并发改两个字段不丢更新（read-modify-write 竞态）', async () => {
+  await withHome(async (env) => {
+    // 10 组「同时把两个开关翻转」的并发请求。
+    await Promise.all([
+      ...Array.from({ length: 10 }, () => patchSettings({ autoCheckin: true }, env)),
+      ...Array.from({ length: 10 }, () => patchSettings({ composerChip: false }, env)),
+    ])
+    const s = await readSettings(env)
+    // 没有串行化时，后写的会覆盖先写的，两项里至少一项会回到旧值。
+    assert.equal(s.autoCheckin, true, 'autoCheckin 应保留')
+    assert.equal(s.composerChip, false, 'composerChip 应保留')
+  })
+})
+
+test('并发写不会产生损坏的 JSON（临时文件名唯一）', async () => {
+  await withHome(async (env) => {
+    await Promise.all(Array.from({ length: 20 }, (_, i) => writeSettings(
+      { schemaVersion: 1, composerChip: i % 2 === 0, autoCheckin: i % 3 === 0 },
+      env,
+    )))
+    // 读回来必须是合法结构；损坏时会回落默认值，这里用「能读到 schemaVersion」判断。
+    const s = await readSettings(env)
+    assert.equal(s.schemaVersion, 1)
+    assert.equal(typeof s.autoCheckin, 'boolean')
+  })
+})
+
+test('并发写后目录里不残留 .tmp 文件', async () => {
+  await withHome(async (env) => {
+    await Promise.all(Array.from({ length: 15 }, () => patchSettings({ autoCheckin: true }, env)))
+    const files = await readdir(env.DSH_HOME!)
+    assert.deepEqual(files.filter((f) => f.endsWith('.tmp')), [], `残留临时文件：${files.join(',')}`)
   })
 })

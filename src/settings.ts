@@ -94,7 +94,9 @@ export async function writeSettings(
   const target = settingsPath(env)
   // `join(target, '..')` 而不是 `dirname(target)`：与其它模块的写法保持一致。
   await mkdir(join(target, '..'), { recursive: true })
-  const tmp = `${target}.${process.pid}.tmp`
+  // 临时文件名必须唯一：只用 pid 的话，同一进程里两个并发写会用同一个 tmp，
+  // A 写的文件被 B 覆盖，A 的 rename 就可能搬走 B 的内容（或撞 ENOENT）。
+  const tmp = `${target}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}.tmp`
   await writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
   await rename(tmp, target)
   return next
@@ -106,13 +108,27 @@ export async function writeSettings(
  * 这是面板和设置路由唯一的写入口 —— 一次只翻转一个开关，不必把整份设置
  * 回传给服务端，也就不会出现「前端传了旧值把另一项覆盖掉」。
  */
-export async function patchSettings(
+/**
+ * 写设置的串行队列。
+ *
+ * `patchSettings` 是 read-modify-write：两个并发的「只改一个字段」请求会各自
+ * 读到同一份旧值，后写的那个把先写的覆盖掉 —— 用户点了两个开关，只有一个生效。
+ * 面板连点、或面板与自动签到同时改设置时会真实发生。
+ */
+let settingsQueue: Promise<unknown> = Promise.resolve()
+
+export function patchSettings(
   patch: Partial<Pick<MadaoSettings, 'composerChip' | 'autoCheckin'>>,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<MadaoSettings> {
-  const current = await readSettings(env)
-  const next = normalizeSettings({ ...current, ...patch })
-  await writeSettings(next, env)
-  chatLog(`settings updated: composerChip=${next.composerChip} autoCheckin=${next.autoCheckin}`)
-  return next
+  const run = settingsQueue.then(async () => {
+    const current = await readSettings(env)
+    const next = normalizeSettings({ ...current, ...patch })
+    await writeSettings(next, env)
+    chatLog(`settings updated: composerChip=${next.composerChip} autoCheckin=${next.autoCheckin}`)
+    return next
+  })
+  // 队列本身不能因为一次失败就永久卡住：吞掉错误，只影响这一次的调用方。
+  settingsQueue = run.catch(() => undefined)
+  return run
 }

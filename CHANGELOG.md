@@ -45,6 +45,26 @@
   现在按 `max_tokens ?? max_completion_tokens` 取值，并用 `clampMaxTokens()`
   收敛到当前模型的上限。
 
+### 审查发现的并发与边界问题
+
+一次系统性审查（逐条对照代码路径，不是凭感觉）找到五处：
+
+- **并发加载凭证**：`credRetryAt` 只在失败后设置，成功前恒为 0，所以凭证未加载
+  时多个请求会同时去换 STS；而 `loadClientInto` 的失败分支会无条件
+  `ctx.client = null`，A 刚建好连接、B 失败就把它抹掉。现在并发复用同一个
+  Promise，失败分支也只在真的没加载上时才清空。
+- **`/diag/credit` 的 force 从未生效**：注释写着「由面板的刷新按钮传」，但调用点
+  没传，于是在额度退避窗口内点「刷新额度」根本不会真的去查。
+- **带令牌的 OPTIONS 掉进 404**：`decideRequest` 只在未鉴权时返回 preflight，
+  带了令牌被判为 allow，而路由里没有 OPTIONS 分支。现在预检一律 204。
+- **`readBody` 没有大小上限**：三个 POST 入口都是「先把整个 body 攒进内存，
+  再判断」—— 9.5MB 的业务守卫来得太晚。现在边读边计数，超限立即停止接收并回
+  413（带 `Connection: close`）。注意不能直接 `req.destroy()`：那会让客户端只
+  看到 ECONNRESET，拿不到 413。
+- **设置文件的并发写**：`patchSettings` 是 read-modify-write 且无锁，两个并发
+  「只改一个字段」的请求会互相覆盖；`writeSettings` 的临时文件名只用 pid，
+  同进程并发写会用同一个 tmp。现在 patch 串行化、临时文件名唯一化。
+
 ### 日志与数据留存
 
 - **`chat.log` 不再无限增长**。跑了一个月后它长到 **87MB / 24643 行**，其中
@@ -92,9 +112,10 @@
   此时调 ConfigEditor 抛 `HMR transactions cannot be nested`，而写入只在
   `apply()` 跑一次、没有重试。结构性错误（没有 configEditor、被更高层 patch
   覆盖）不重投。
-- 单测 129 → **187** 项，新增 `bridge-auth` / `models-cache` / `retry` /
+- 单测 129 → **200** 项，新增 `bridge-auth` / `models-cache` / `retry` /
   `chat-stream` / `account-and-credit` / `max-tokens` / `log-volume` /
-  `store-passthrough` / `roles-cache` / `credential-recovery` 十组。每条修复都做了反向验证：去掉修复
+  `store-passthrough` / `roles-cache` / `credential-recovery` / `audit-fixes`
+  十一组。每条修复都做了反向验证：去掉修复
   后对应用例必须变红。
 
 ## 0.10.0 — 2026-12-01
