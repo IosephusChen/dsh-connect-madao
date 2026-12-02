@@ -2,121 +2,49 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## 未发布 — 桥接加固与稳定性
+## 0.11.0 — 2026-12-03
 
-吸收自 `dshgo-connect-madao@0.2.2` 的若干实测结论。这些改动不改变任何用户可见的
-功能入口，改的是「会不会出事」和「出事后能不能查」。
+吸收自 **[@IosephusChen](https://github.com/IosephusChen)** 的
+[PR #5](https://github.com/XLNC-L/dsh-connect-madao/pull/5)（桥接加固与四项稳定性修复），
+另修一处 Windows 平台缺陷（见文末「维护者补充」）。
+
+> ⚠️ **对自建客户端的影响**：以前直接 `curl http://127.0.0.1:8765/...` 的脚本，现在需要
+> 带上 `Authorization: Bearer bridge-local`。插件自身（设置面板、状态胶囊、模型请求）
+> 走同源转发或已配置的头，**无需任何改动**。
 
 ### 安全
 
-- **桥接不再对任意 `Origin` 放行**。此前 `Access-Control-Allow-Origin` 回
-  `<请求里的 Origin>`，理由是「只监听 127.0.0.1」。但 127.0.0.1 只挡住外网，
-  挡不住用户浏览器里的其它网页：任何站点都能跨源读 `/diag/credit`（含 AK/SK
-  掩码）、通过 `/diag/credentials` 覆写凭证。现在带 `Origin` 一律 403，且不再
-  发任何 CORS 放行头；插件自己的界面走同源转发，不需要 CORS。
-- **除 `/healthz` 外全部要求 `Authorization: Bearer bridge-local`**。这个值与
-  写进 llm-pi-ai provider 的头相同，所以模型请求天然带着它，用户无感知；手敲
-  `curl` 时需要显式加头。
-- **未鉴权的 `/healthz` 只回 `{ok, stage}`**，不再泄露 AK/SK 掩码、STS 到期、
-  模型数量与签到状态。
-- 访问控制集中到 `bridge-auth.ts` 的 `decideRequest()` 纯函数，新增路由不会
-  因为忘了写鉴权而漏掉。
+- **拒绝浏览器来源**：带 `Origin` 的请求一律 403，不再回 `Access-Control-Allow-Origin`。
+  背景：桥接只监听 `127.0.0.1` 只挡住外网，用户浏览器里的任意网页仍能跨源打到它；
+  此前任何站点都能读走 `/diag/credit` 里的 AK/SK 掩码、用 `/diag/credentials` 覆写凭证。
+- **除 `/healthz` 外要求 `Authorization: Bearer bridge-local`**。该值与写进 `llm-pi-ai`
+  provider 的头相同，模型请求天然带它。
+- **未鉴权的 `/healthz` 降级**为只回 `{ok, stage}`，不再暴露 AK/SK 掩码、STS 到期、
+  模型数量、签到状态。
+- 访问控制集中到 `bridge-auth.ts` 的 `decideRequest()` 纯函数，新增路由不会漏写鉴权。
 
 ### 修复
 
-- **点「停止」不再继续烧 token**。`chatStream()` 此前不接受 `AbortSignal`，
-  客户端断开只关掉本机连接，上游 SSE 仍在生成。现在客户端断开即 abort 上游。
-- **上游报错后不再补 `finish:'stop'` + `[DONE]`**。以前错误帧发完仍会照常收尾，
-  于是半截回答在只看 `finish_reason` 的客户端里显示成「正常完成」，一次失败的
-  对话被记成成功。现在发完错误帧直接结束。
-- **换账号会清掉旧状态**。AK 变了（或凭证来源从 env 切到文件）时，清空额度
-  缓存、额度/STS 退避计数与「上次签到领到多少」—— 以前界面会挂着上一个账号的
-  余额，看着像新账号还有钱。
-- **模型清单落盘缓存**（`models-cache.json`）。网关不可达时用上次成功同步的
-  清单，而不是退回写死在源码里的旧兜底表 —— 后者会让 provider 里的模型 id
-  对不上，选择器里全是点了不响的模型。缓存里的 `maxOutput` 一律收敛到 32768。
+- **点「停止」不再继续烧 token**：`chatStream()` 支持 `AbortSignal`，客户端断开时中止上游。
+- **上游报错后不再补 `finish:'stop'` + `[DONE]`**：避免半截回答被当成正常完成。
+- **换账号清旧状态**：AK 或凭证来源变化时清空额度缓存、退避计数与自动签到上次结果。
+- **模型清单落盘缓存**（`~/.config/dsh-connect-madao/models-cache.json`）：网关不可达时
+  用上次成功清单，而不是退回写死的旧快照。
+- **额度查询退避**（30s→…→5min）、**STS 续期退避**（2s→…→60s）。
+- **provider 写入撞 HMR 事务自动重投**（2s→4s→…最多 5 次）——根治「装完/升级完模型
+  不出现、重启一次才出现」（`HMR transactions cannot be nested`）。
 
-### 修复（续）
+### 维护者补充（本仓库）
 
-- **`max_completion_tokens` 不再被丢弃**。DSH 0.2.x 发的是 OpenAI 新字段
-  `max_completion_tokens`，老字段 `max_tokens` 往往不传；早期只认后者，于是
-  按模型上限算好的 32768 退回写死的 65536，实际发给网关的是两倍。日志表现为
-  `max_tokens=未传 max_completion_tokens=32768 → 实际发给网关=65536`。
-  现在按 `max_tokens ?? max_completion_tokens` 取值，并用 `clampMaxTokens()`
-  收敛到当前模型的上限。
+- **修 Windows 上并发写设置时报 `EPERM`**：`settings.ts` 的原子替换改为
+  `renameWithRetry()`，对 `EPERM`/`EACCES`/`EBUSY` 做短退避重试（1→16ms，最多 5 次），
+  写盘失败时清理自己的临时文件。原实现直接 `rename`，Windows 在目标被瞬时占用时会抛
+  `EPERM` —— 实测 20 次并发写有约 5 次失败，用户快速连点开关即可触发。
 
-### 审查发现的并发与边界问题
+### 测试
 
-一次系统性审查（逐条对照代码路径，不是凭感觉）找到五处：
-
-- **并发加载凭证**：`credRetryAt` 只在失败后设置，成功前恒为 0，所以凭证未加载
-  时多个请求会同时去换 STS；而 `loadClientInto` 的失败分支会无条件
-  `ctx.client = null`，A 刚建好连接、B 失败就把它抹掉。现在并发复用同一个
-  Promise，失败分支也只在真的没加载上时才清空。
-- **`/diag/credit` 的 force 从未生效**：注释写着「由面板的刷新按钮传」，但调用点
-  没传，于是在额度退避窗口内点「刷新额度」根本不会真的去查。
-- **带令牌的 OPTIONS 掉进 404**：`decideRequest` 只在未鉴权时返回 preflight，
-  带了令牌被判为 allow，而路由里没有 OPTIONS 分支。现在预检一律 204。
-- **`readBody` 没有大小上限**：三个 POST 入口都是「先把整个 body 攒进内存，
-  再判断」—— 9.5MB 的业务守卫来得太晚。现在边读边计数，超限立即停止接收并回
-  413（带 `Connection: close`）。注意不能直接 `req.destroy()`：那会让客户端只
-  看到 ECONNRESET，拿不到 413。
-- **设置文件的并发写**：`patchSettings` 是 read-modify-write 且无锁，两个并发
-  「只改一个字段」的请求会互相覆盖；`writeSettings` 的临时文件名只用 pid，
-  同进程并发写会用同一个 tmp。现在 patch 串行化、临时文件名唯一化。
-
-### 日志与数据留存
-
-- **`chat.log` 不再无限增长**。跑了一个月后它长到 **87MB / 24643 行**，其中
-  93% 的体积来自请求行逐条列出的 `msgs=[role:长度,...]`：中位数 385 条、最长
-  3007 条消息时，单行能到 35KB。现在改成「聚合 + 头尾采样」，摘要长度不随消息数
-  增长；并加了 8MB 上限，超过就轮转成 `chat.log.1`，最多留两份。
-  排查需要的「几条消息、角色怎么分布、头尾长什么样」都还在。
-- **`store` 字段改为透传**。pi-ai 在 provider 声明 supportsStore 时发
-  `store: false`（网关不要保存这轮对话），而 `buildUpstreamBody()` 的白名单
-  重建会把它丢掉，网关于是按自己的默认值处理。用户以为已经声明了不留存，实际
-  可能被存下来 —— 这不是性能问题，是数据留存承诺的问题。
-
-### 修复（续）
-
-- **启动时一次网络抖动会让插件永久报废**。2026-12-02 的真实事故：fnOS 升级后
-  Host 于 18:45 启动，那一刻网络还没恢复，所有凭证来源都在换 STS 时
-  `fetch failed`；之后网络早就通了，插件却**整整 8 小时**卡在
-  `stage:"credentials"`，只能重启才能救。
-  原因在 `ensureFreshClient()` 第一行 `if (!ctx.loaded) return` —— 凭证没加载上
-  时没有任何重试路径。现在按 30s → 5min 退避重试加载凭证，成功后清掉
-  `loadError` 并写一行 `credentials: 重试成功，桥接已恢复`；`/diag/test`
-  也不再在未加载时直接返回。
-- **网络错误不再只说 `fetch failed`**。Node 的 fetch 在网络层失败时把真正的
-  原因藏在 `error.cause.{code,syscall,hostname}` 里，不透出来用户只看到
-  「所有凭证来源都不可用 → fetch failed」，分不清是断网、DNS 还是证书问题。
-  现在会写成 `IAM 请求发不出去（ECONNREFUSED / connect iam....），…`。
-  顺带给 IAM 请求加了 15 秒超时（此前无超时，网络半断时会一直挂着）。
-
-### 减少无谓往返
-
-- **企业角色信息缓存 10 分钟**。输入框胶囊每 60 秒调一次 `/diag/account`，
-  而它每次都拉 `/snap-manager/v1/member/roles` —— 一小时 60 次往返只为刷新一个
-  几乎不变的列表。现在缓存 10 分钟（并跟随账号指纹失效），把这块请求砍掉约 90%。
-  拉取失败时保留旧值，不让一次抖动把界面上已有的角色清空。
-
-### 其它
-
-- **额度查询失败退避**（30s → 60s → … → 5min）：面板连点「刷新额度」不再
-  变成连打网关；退避窗口内返回上一次的结果并标明已过期。日志只在第 1 次和
-  每 10 次记录，一次网关抖动不会刷满 `chat.log`。
-- **STS 续期失败退避**（2s → … → 60s）：抖动期间不再每个聊天请求都先白等一轮
-  IAM 超时。
-- **provider 写入撞上 HMR 事务时自动重投**（2s → 4s → … 最多 5 次）。这是
-  「装完/升级完模型不出现、重启一次才出现」的根因：插件在 HMR 事务里被 apply，
-  此时调 ConfigEditor 抛 `HMR transactions cannot be nested`，而写入只在
-  `apply()` 跑一次、没有重试。结构性错误（没有 configEditor、被更高层 patch
-  覆盖）不重投。
-- 单测 129 → **200** 项，新增 `bridge-auth` / `models-cache` / `retry` /
-  `chat-stream` / `account-and-credit` / `max-tokens` / `log-volume` /
-  `store-passthrough` / `roles-cache` / `credential-recovery` / `audit-fixes`
-  十一组。每条修复都做了反向验证：去掉修复
-  后对应用例必须变红。
+单测 129 → **200 项全部通过**（含新增 `bridge-auth` / `chat-stream` / `account-and-credit`
+/ `models-cache` / `retry` 等 9 组回归），并已做反向验证：去掉任一修复，对应用例变红。
 
 ## 0.10.0 — 2026-12-01
 

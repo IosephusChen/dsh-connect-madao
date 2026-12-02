@@ -75,10 +75,22 @@ STS 由插件调 IAM 自动换取并按期续租；模型清单在每次启动�
 
 就这样。插件会自动：
 
-1. 起本地桥接服务 `http://127.0.0.1:8765/v1`
+1. 起本地桥接服务 `http://127.0.0.1:8765/v1`（端口可配，见下）
 2. 从网关拉当前模型清单（含倍率、是否多模态、可选思考强度）
 3. 通过 DSH ConfigEditor 把 `madao` 合并到 `llm-pi-ai.providers`，保留继承层和当前配置中的其他渠道
 4. 把 `madao` provider 注册进 DSH
+
+**端口冲突时换一个**：默认 8765。若该端口被别的程序占用（日志里会出现
+`EADDRINUSE`、面板显示「桥接服务未就绪」），在 profile 的 `cordis.patch.yml` 末尾加：
+
+```yaml
+- id: dsh-connect-madao
+  config:
+    port: 8770
+```
+
+插件会按这个值起桥接，并自动把 provider 的 `baseURL` 同步过去；设置面板走同源转发，
+不依赖具体端口，无需额外改动。
 
 **不需要手写任何 YAML**，上游上新模型或调价，重启即同步。目录不变时不会重复写入；更改桥接端口后会同步本插件管理的渠道地址。若同名 `madao` 渠道由用户自行配置，插件会保留并在日志中提示冲突。
 
@@ -298,7 +310,10 @@ lib/              构建产物
 
 ## 致谢
 
-- **[@IosephusChen](https://github.com/IosephusChen)** —— 0.9.3 的两项修复均来自他的
+- **[@IosephusChen](https://github.com/IosephusChen)** —— 0.11.0 的桥接加固与稳定性修复
+  （拒绝浏览器来源 + Bearer 鉴权、停止时中止上游、错误帧不再补收尾、换账号清状态、
+  模型落盘缓存、额度/STS 退避、HMR 事务重投）来自他的
+  [PR #5](https://github.com/XLNC-L/dsh-connect-madao/pull/5)；0.9.3 的两项修复来自
   [PR #2](https://github.com/XLNC-L/dsh-connect-madao/pull/2)：设置面板改走 DSH 同源转发
   （修复 NAS/远程访问时连不上本地桥接）、模型渠道经 `configEditor` 运行时合并
   （修复码道模型被其它渠道配置覆盖）。
