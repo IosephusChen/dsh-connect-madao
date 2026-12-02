@@ -129,6 +129,22 @@ node lib/bin.js serve --port 8765
 
 ---
 
+## 日志
+
+`~/.dsh-connect-madao/chat.log` 只记元数据，不记消息内容。
+
+体积控制（0.11 起）：请求行里的消息摘要按「聚合 + 头尾采样」输出，长度不随会话
+条数增长；文件超过 8MB 轮转成 `chat.log.1`，最多留两份。此前只 append 不轮转，
+实测一个月长到 87MB，其中 93% 是逐条列出的消息长度。
+
+排查空响应时该看的三处：
+
+- `chat in=...` 行：`est_tokens`（估算）、`实际发给网关`（真实 max_tokens）、
+  `sysHash`（前缀指纹，变了说明上游 prompt 在变）；
+- `chat done stream ...` 行：`cached=x/y`（前缀缓存命中，命中率高说明省额度）、
+  末尾的 `⚠` 标记（完全空响应 / content 为空）；
+- `UPSTREAM_ERROR`：上游错误码，内容审核是 `InferHub.ModelArts.81011.403`。
+
 ## 接口
 
 除 `/healthz` 外，所有接口都要求 `Authorization: Bearer bridge-local`（与写进 provider 的那个头一致，模型请求天然带着它）。带 `Origin` 的请求一律 403：桥接只服务本机引擎，不为任何网页提供 CORS。

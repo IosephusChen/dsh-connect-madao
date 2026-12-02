@@ -23,7 +23,7 @@ import { FALLBACK_MODELS, type ModelInfo } from './models.ts'
 import { parseStsIdentity } from './identity.ts'
 import { evaluateExpiry } from './credit-expiry.ts'
 import { claimAllCheckins, claimCheckin, queryCheckin, type CheckinState } from './checkin.ts'
-import { chatLog, logDir } from './protocol/log.ts'
+import { chatLog, logDir, summarizeMessages } from './protocol/log.ts'
 import { patchSettings, readSettings } from './settings.ts'
 import { decideRequest } from './bridge-auth.ts'
 import { backoffDelayMs, shouldLogFailure } from './retry.ts'
@@ -88,6 +88,14 @@ interface Ctx {
   /** 最近一次成功读到的额度。退避窗口内直接回它，并标明已过期多久。 */
   creditStale?: CreditInfo & { staleMs: number; cachedAt?: number }
   /**
+   * 角色信息的缓存。
+   *
+   * `/snap-manager/v1/member/roles` 是企业角色，几乎不变，但胶囊每 60 秒
+   * 调一次 `/diag/account`，每次都拉一遍 —— 一小时 60 次纯浪费的网关往返。
+   * 缓存 10 分钟：够快反映权限变更，又砍掉 90% 的请求。
+   */
+  rolesCache?: { roles: unknown[]; at: number; account: string }
+  /**
    * 已同步给 provider 的账号指纹（AK 前 8 位 + 来源）。
    *
    * 换了账号就必须清掉额度/签到/退避记录 —— 否则界面上会挂着上一个人的余额，
@@ -134,6 +142,7 @@ export function resetAccountState(ctx: Ctx, loaded: LoadResult): void {
   ctx.creditStale = undefined
   ctx.stsFailures = 0
   ctx.stsRetryAt = 0
+  ctx.rolesCache = undefined
   ctx.autoCheckin?.resetAccount()
   chatLog(`account changed (${previous} → ${next})：已清空额度/签到缓存`)
 }
@@ -848,9 +857,9 @@ export async function chatCompletion(
 
   // 记录实际发往网关的关键参数，便于排查空响应
   const rb = rawBody as any
-  const msgBrief = (rb.messages ?? [])
-    .map((m: any) => `${m.role}:${typeof m.content === 'string' ? m.content.length : Array.isArray(m.content) ? 'arr' + m.content.length : typeof m.content}`)
-    .join(',')
+  // 聚合 + 头尾采样，长度不随消息数增长（以前逐条列出，最长的一条 35KB、
+  // 占整个日志体积的 93%）。
+  const msgBrief = summarizeMessages(rb.messages)
   // 前缀指纹：缓存是按 token 前缀匹配的，长度相同不代表内容相同。
   // 记录第一条 system 的 sha256 前 8 位，对比两次请求就能看出前缀是否稳定 ——
   // 指纹一致却没命中，才是网关的问题；指纹变了，就是上游 prompt 在变。
@@ -867,7 +876,7 @@ export async function chatCompletion(
       ` max_tokens=${rb.max_tokens ?? '未传'} max_completion_tokens=${rb.max_completion_tokens ?? '未传'}` +
       ` → 实际发给网关=${(upstreamBody as any).max_tokens}` +
       ` stream=${wantStream} est_tokens=${estTokens}` +
-      ` msgs=[${msgBrief}] tools=${Array.isArray(rb.tools) ? rb.tools.length : 0}` +
+      ` msgs=${msgBrief} tools=${Array.isArray(rb.tools) ? rb.tools.length : 0}` +
       ` sysHash=${sysHash}` +
       ` 顶层字段=${Object.keys(rb).join('|')}`,
   )
@@ -1238,6 +1247,9 @@ async function queryCredit(client: MadaoClient): Promise<CreditInfo | null> {  t
   }
 }
 
+/** 企业角色信息的缓存时长（10 分钟）。 */
+const ROLES_CACHE_MS = 10 * 60_000
+
 /** 额度接口失败后的退避上限（5 分钟）与基数（30 秒）。 */
 const CREDIT_BACKOFF_BASE_MS = 30_000
 const CREDIT_BACKOFF_MAX_MS = 5 * 60_000
@@ -1289,7 +1301,7 @@ export async function queryCreditThrottled(ctx: Ctx, client: MadaoClient, force 
  * 额度默认现查，但失败会退避（见 queryCreditThrottled）；`force` 由面板上
  * 显式的「刷新额度」按钮传，跳过退避但不清零失败计数。
  */
-async function accountInfo(ctx: Ctx): Promise<unknown> {
+export async function accountInfo(ctx: Ctx): Promise<unknown> {
   if (!ctx.loaded || !ctx.client) {
     return { ok: false, stage: 'credentials', error: ctx.loadError }
   }
@@ -1340,11 +1352,22 @@ async function accountInfo(ctx: Ctx): Promise<unknown> {
       }
     }
 
-    // 角色信息拿不到也无所谓，纯展示
-    try {
-      const roles = (await ctx.client.getJson('/snap-manager/v1/member/roles')) as any
-      base.roles = roles?.enterprise_roles ?? []
-    } catch {}
+    // 角色信息拿不到也无所谓，纯展示 —— 所以缓存，不每次都拉。
+    const accountKey = accountFingerprint(ctx.loaded)
+    const cached = ctx.rolesCache
+    if (cached && cached.account === accountKey && Date.now() - cached.at < ROLES_CACHE_MS) {
+      base.roles = cached.roles
+    } else {
+      try {
+        const roles = (await ctx.client.getJson('/snap-manager/v1/member/roles')) as any
+        const list = roles?.enterprise_roles ?? []
+        ctx.rolesCache = { roles: list, at: Date.now(), account: accountKey }
+        base.roles = list
+      } catch {
+        // 拉失败时如果有旧值就继续用，别让一次抖动把界面上已有的角色清空。
+        if (cached) base.roles = cached.roles
+      }
+    }
 
     return { ok: true, stage: 'ready', ...base }
   } catch (err) {

@@ -45,6 +45,25 @@
   现在按 `max_tokens ?? max_completion_tokens` 取值，并用 `clampMaxTokens()`
   收敛到当前模型的上限。
 
+### 日志与数据留存
+
+- **`chat.log` 不再无限增长**。跑了一个月后它长到 **87MB / 24643 行**，其中
+  93% 的体积来自请求行逐条列出的 `msgs=[role:长度,...]`：中位数 385 条、最长
+  3007 条消息时，单行能到 35KB。现在改成「聚合 + 头尾采样」，摘要长度不随消息数
+  增长；并加了 8MB 上限，超过就轮转成 `chat.log.1`，最多留两份。
+  排查需要的「几条消息、角色怎么分布、头尾长什么样」都还在。
+- **`store` 字段改为透传**。pi-ai 在 provider 声明 supportsStore 时发
+  `store: false`（网关不要保存这轮对话），而 `buildUpstreamBody()` 的白名单
+  重建会把它丢掉，网关于是按自己的默认值处理。用户以为已经声明了不留存，实际
+  可能被存下来 —— 这不是性能问题，是数据留存承诺的问题。
+
+### 减少无谓往返
+
+- **企业角色信息缓存 10 分钟**。输入框胶囊每 60 秒调一次 `/diag/account`，
+  而它每次都拉 `/snap-manager/v1/member/roles` —— 一小时 60 次往返只为刷新一个
+  几乎不变的列表。现在缓存 10 分钟（并跟随账号指纹失效），把这块请求砍掉约 90%。
+  拉取失败时保留旧值，不让一次抖动把界面上已有的角色清空。
+
 ### 其它
 
 - **额度查询失败退避**（30s → 60s → … → 5min）：面板连点「刷新额度」不再
@@ -57,8 +76,9 @@
   此时调 ConfigEditor 抛 `HMR transactions cannot be nested`，而写入只在
   `apply()` 跑一次、没有重试。结构性错误（没有 configEditor、被更高层 patch
   覆盖）不重投。
-- 单测 129 → 161 项，新增 `bridge-auth` / `models-cache` / `retry` /
-  `chat-stream` / `account-and-credit` 五组。每条修复都做了反向验证：去掉修复
+- 单测 129 → **184** 项，新增 `bridge-auth` / `models-cache` / `retry` /
+  `chat-stream` / `account-and-credit` / `max-tokens` / `log-volume` /
+  `store-passthrough` / `roles-cache` 九组。每条修复都做了反向验证：去掉修复
   后对应用例必须变红。
 
 ## 0.10.0 — 2026-12-01

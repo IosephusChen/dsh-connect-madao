@@ -178,6 +178,13 @@ export function buildUpstreamBody(
     // 而实际上缓存是工作的（实测同一个 2434 token 的请求，其中 2304
     // 来自缓存，约 95%），只是数字没被返回上来。
     ...(req.stream_options ? { stream_options: req.stream_options } : {}),
+    // `store` 必须转发。
+    //
+    // pi-ai 在 provider 声明 supportsStore 时会发 `store: false`（openai-completions
+    // 分支里写死的），含义是「网关不要保存这轮对话」。白名单重建请求体时把它丢掉，
+    // 网关就按自己的默认值处理 —— 用户以为已经声明了不留存，实际可能被留存。
+    // 这不是性能问题，是数据留存承诺的问题，所以原样透传。
+    ...('store' in req ? { store: (req as { store?: unknown }).store } : {}),
     ...(typeof req.temperature === 'number' ? { temperature: req.temperature } : {}),
     ...(typeof req.top_p === 'number' ? { top_p: req.top_p } : {}),
     ...(req.stop ? { stop: req.stop } : {}),
