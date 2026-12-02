@@ -20,7 +20,8 @@
 | 自动签到（默认关闭 + 开关） | ✅ 真机验证（runs / 节流 / 已领判定） |
 | 前端设置面板 + 侧栏入口 + 浅色配色 | ✅ 构建通过（61.9KB bundle） |
 | 输入框状态胶囊 | ✅ 构建通过 |
-| 单测总数 | ✅ **129 项通过**（`node --test --experimental-strip-types tests/*.spec.ts`） |
+| 单测总数 | ✅ **200 项通过**（`node --test --experimental-strip-types tests/*.spec.ts`） |
+| 桥接访问控制（拒绝 Origin / Bearer 令牌 / healthz 降级） | ✅ 单测 + 真机鉴权矩阵 5/5 |
 
 **已实测打通**：`doctor` 四步全绿，HTTP 流式返回 `reasoning_content` + `content` + `[DONE]`，非流式返回完整 JSON。
 
@@ -137,7 +138,10 @@ node lib/bin.js models --write # 刷新插件条目补丁；模型目录由插�
 node lib/bin.js serve --port 8765
 ```
 
-然后把任意 OpenAI 兼容客户端的 base URL 指向 `http://127.0.0.1:8765/v1`。
+然后把任意 OpenAI 兼容客户端的 base URL 指向 `http://127.0.0.1:8765/v1`，
+并带上 API Key **`bridge-local`**（0.11.0 起桥接要鉴权，等价于请求头
+`Authorization: Bearer bridge-local`）。多数客户端把 API Key 直接拼成这个头，
+填 `bridge-local` 即可；同时**不要**设置自定义 `Origin` 头，否则会被 403。
 
 ---
 
@@ -166,8 +170,12 @@ node lib/bin.js serve --port 8765
 | POST | `/v1/chat/completions` | 对话，支持 `stream` |
 | GET | `/v1/models` | 当前网关模型清单（数量随上游动态变化，本机实测 9 个） |
 | GET | `/healthz` | 存活与阶段；**无令牌时只回 `{ok, stage}`**，不暴露凭证、额度、模型数 |
-| GET / POST | `/diag/account`、`/diag/checkin` | 账号额度、签到状态 |
-| POST | `/diag/checkin`、`/diag/checkin/all` | 签今天的到 / 领取全部可领活动 |
+| GET | `/diag/account` | 账号信息 + 额度 + 到期待遇（60 秒退避，状态胶囊轮询用） |
+| GET | `/diag/credit` | 同上，但**跳过退避强制刷新**（用户主动点「刷新额度」） |
+| GET / POST | `/diag/checkin` | 签到状态；POST 为签今天的到 |
+| POST | `/diag/checkin/all` | 领取全部可领活动 |
+| GET / POST | `/diag/test` | 完整链路自检（STS → 协商 → 模型 → 额度） |
+| POST | `/diag/credentials` | 覆写凭证（设置页保存账号时用） |
 | GET / POST | `/settings` | 界面开关与自动签到状态（`composerChip` / `autoCheckin`） |
 
 手动调用时需要自己加头：
@@ -175,6 +183,9 @@ node lib/bin.js serve --port 8765
 ```bash
 curl -H 'Authorization: Bearer bridge-local' http://127.0.0.1:8765/diag/credit
 ```
+
+> 令牌是固定的 `bridge-local`，写死在 `provider-profile.ts` 与 `bridge-auth.ts` 两处，值必须一致。
+> 它防的是**本机浏览器里的其它网页**跨源打桥接，不是防本机进程 —— 同一台机器上能读到你 profile 的程序本来就能看到它。
 
 ---
 
@@ -330,11 +341,3 @@ lib/              构建产物
   这两条协议事实也是他先实测出来的。
 
 变更明细见 [CHANGELOG.md](./CHANGELOG.md)。
-
-
-
-
-
-
-
-
