@@ -34,6 +34,20 @@ export interface ChatRequestBody {
 const DEFAULT_MAX_TOKENS = 65536
 
 /**
+ * 单次输出上限按模型收敛。
+ *
+ * 不传就用模型上限，传大了也压回来 —— 网关对超上限的 max_tokens 会直接 400，
+ * 而日志里只会看到「参数无效」，看不出是这里的问题。
+ */
+export function clampMaxTokens(requested: unknown, maxOutput: number | undefined): number {
+  const cap =
+    typeof maxOutput === 'number' && Number.isFinite(maxOutput) && maxOutput > 0 ? maxOutput : DEFAULT_MAX_TOKENS
+  const value = Number(requested)
+  if (!Number.isFinite(value) || value <= 0) return cap
+  return Math.min(Math.floor(value), cap)
+}
+
+/**
  * 检测消息里是否夹带图片 / 非文本内容。
  *
  * 桥接目前只转发文本：`flattenContent()` 会把 image part 变成空串。
@@ -123,7 +137,11 @@ export function hasUnsupportedContent(messages: OpenAIMessage[] | undefined): st
  * - 强制 stream=true（本插件只做流式；非流式由上层聚合）
  * - 补 max_tokens 默认值
  */
-export function buildUpstreamBody(req: ChatRequestBody, overrides: Partial<ChatRequestBody> = {}): ChatRequestBody {
+export function buildUpstreamBody(
+  req: ChatRequestBody,
+  maxOutput?: number,
+  overrides: Partial<ChatRequestBody> = {},
+): ChatRequestBody {
   const messages = (req.messages ?? []).map((m) => ({
     // 网关不认 `developer` 角色。
     // OpenAI 新规范里 DSH 用 developer 承载系统提示，而码道网关只接受
@@ -140,7 +158,13 @@ export function buildUpstreamBody(req: ChatRequestBody, overrides: Partial<ChatR
   const body: ChatRequestBody = {
     model: req.model,
     messages: messages as OpenAIMessage[],
-    max_tokens: req.max_tokens ?? DEFAULT_MAX_TOKENS,
+    max_tokens: clampMaxTokens(
+      // DSH 从 0.2.x 起发的是 OpenAI 新名字 `max_completion_tokens`，
+      // 老字段 `max_tokens` 往往不传。只认前者会把 32768 丢掉、退回 65536，
+      // 于是明明按模型上限发的请求，实际发给网关的却是两倍。
+      req.max_tokens ?? (req as { max_completion_tokens?: number }).max_completion_tokens,
+      maxOutput,
+    ),
     stream: true,
     // stream_options 必须转发。
     //
@@ -154,6 +178,13 @@ export function buildUpstreamBody(req: ChatRequestBody, overrides: Partial<ChatR
     // 而实际上缓存是工作的（实测同一个 2434 token 的请求，其中 2304
     // 来自缓存，约 95%），只是数字没被返回上来。
     ...(req.stream_options ? { stream_options: req.stream_options } : {}),
+    // `store` 必须转发。
+    //
+    // pi-ai 在 provider 声明 supportsStore 时会发 `store: false`（openai-completions
+    // 分支里写死的），含义是「网关不要保存这轮对话」。白名单重建请求体时把它丢掉，
+    // 网关就按自己的默认值处理 —— 用户以为已经声明了不留存，实际可能被留存。
+    // 这不是性能问题，是数据留存承诺的问题，所以原样透传。
+    ...('store' in req ? { store: (req as { store?: unknown }).store } : {}),
     ...(typeof req.temperature === 'number' ? { temperature: req.temperature } : {}),
     ...(typeof req.top_p === 'number' ? { top_p: req.top_p } : {}),
     ...(req.stop ? { stop: req.stop } : {}),

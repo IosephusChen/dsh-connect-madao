@@ -2,6 +2,50 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## 0.11.0 — 2026-12-03
+
+吸收自 **[@IosephusChen](https://github.com/IosephusChen)** 的
+[PR #5](https://github.com/XLNC-L/dsh-connect-madao/pull/5)（桥接加固与四项稳定性修复），
+另修一处 Windows 平台缺陷（见文末「维护者补充」）。
+
+> ⚠️ **对自建客户端的影响**：以前直接 `curl http://127.0.0.1:8765/...` 的脚本，现在需要
+> 带上 `Authorization: Bearer bridge-local`。插件自身（设置面板、状态胶囊、模型请求）
+> 走同源转发或已配置的头，**无需任何改动**。
+
+### 安全
+
+- **拒绝浏览器来源**：带 `Origin` 的请求一律 403，不再回 `Access-Control-Allow-Origin`。
+  背景：桥接只监听 `127.0.0.1` 只挡住外网，用户浏览器里的任意网页仍能跨源打到它；
+  此前任何站点都能读走 `/diag/credit` 里的 AK/SK 掩码、用 `/diag/credentials` 覆写凭证。
+- **除 `/healthz` 外要求 `Authorization: Bearer bridge-local`**。该值与写进 `llm-pi-ai`
+  provider 的头相同，模型请求天然带它。
+- **未鉴权的 `/healthz` 降级**为只回 `{ok, stage}`，不再暴露 AK/SK 掩码、STS 到期、
+  模型数量、签到状态。
+- 访问控制集中到 `bridge-auth.ts` 的 `decideRequest()` 纯函数，新增路由不会漏写鉴权。
+
+### 修复
+
+- **点「停止」不再继续烧 token**：`chatStream()` 支持 `AbortSignal`，客户端断开时中止上游。
+- **上游报错后不再补 `finish:'stop'` + `[DONE]`**：避免半截回答被当成正常完成。
+- **换账号清旧状态**：AK 或凭证来源变化时清空额度缓存、退避计数与自动签到上次结果。
+- **模型清单落盘缓存**（`~/.config/dsh-connect-madao/models-cache.json`）：网关不可达时
+  用上次成功清单，而不是退回写死的旧快照。
+- **额度查询退避**（30s→…→5min）、**STS 续期退避**（2s→…→60s）。
+- **provider 写入撞 HMR 事务自动重投**（2s→4s→…最多 5 次）——根治「装完/升级完模型
+  不出现、重启一次才出现」（`HMR transactions cannot be nested`）。
+
+### 维护者补充（本仓库）
+
+- **修 Windows 上并发写设置时报 `EPERM`**：`settings.ts` 的原子替换改为
+  `renameWithRetry()`，对 `EPERM`/`EACCES`/`EBUSY` 做短退避重试（1→16ms，最多 5 次），
+  写盘失败时清理自己的临时文件。原实现直接 `rename`，Windows 在目标被瞬时占用时会抛
+  `EPERM` —— 实测 20 次并发写有约 5 次失败，用户快速连点开关即可触发。
+
+### 测试
+
+单测 129 → **200 项全部通过**（含新增 `bridge-auth` / `chat-stream` / `account-and-credit`
+/ `models-cache` / `retry` 等 9 组回归），并已做反向验证：去掉任一修复，对应用例变红。
+
 ## 0.10.0 — 2026-12-01
 
 本版功能来自 **[@KaenFelix](https://github.com/KaenFelix)** 的

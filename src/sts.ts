@@ -78,11 +78,28 @@ export async function getStsFromIam(
     sk,
   })
 
-  const res = await fetch(`https://${IAM_HOST}${IAM_REQUEST_PATH}`, {
-    method: 'POST',
-    headers,
-    body,
-  })
+  let res: Response
+  try {
+    res = await fetch(`https://${IAM_HOST}${IAM_REQUEST_PATH}`, {
+      method: 'POST',
+      headers,
+      body,
+      signal: AbortSignal.timeout(15_000),
+    })
+  } catch (error) {
+    // Node 的 fetch 在网络层失败时只给一句 `fetch failed`，真正的原因在
+    // `error.cause.{code,syscall,hostname}` 里。不透出来，用户只能看到
+    // 「所有凭证来源都不可用 → fetch failed」，完全不知道是断网、DNS 还是
+    // 证书问题 —— 这个错误信息曾经害得一次排查从头查起。
+    const cause = (error as { cause?: { code?: string; syscall?: string; hostname?: string } }).cause
+    const detail = [
+      cause?.code,
+      cause?.syscall && cause?.hostname ? `${cause.syscall} ${cause.hostname}` : cause?.hostname,
+    ]
+      .filter(Boolean)
+      .join(' / ')
+    throw new Error(`IAM 请求发不出去${detail ? `（${detail}）` : ''}：${(error as Error)?.message ?? error}`)
+  }
 
   const text = await res.text()
 

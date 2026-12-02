@@ -145,8 +145,15 @@ export class MadaoClient {
    * 发起一次加密 chat 请求，返回已解密的 SSE 文本事件流。
    *
    * @param payload 上游期望的请求体（JSON 可序列化）
+   * @param extraHeaders 额外请求头
+   * @param signal 取消信号。调用方在「用户点停止 / 客户端断开」时 abort，
+   *   网关侧的生成会随之中断 —— 不传就等于把 token 烧到流自然结束。
    */
-  async chatStream(payload: unknown, extraHeaders: Record<string, string> = {}): Promise<ReadableStream<Uint8Array>> {
+  async chatStream(
+    payload: unknown,
+    extraHeaders: Record<string, string> = {},
+    signal?: AbortSignal,
+  ): Promise<ReadableStream<Uint8Array>> {
     const key = await this.ensureSessionKey()
     const url = new URL(this.gateway + CHAT_PATH)
     const ts = Date.now()
@@ -181,6 +188,7 @@ export class MadaoClient {
         ...extraHeaders,
       },
       body,
+      ...(signal ? { signal } : {}),
     })
 
     if (!res.ok) {

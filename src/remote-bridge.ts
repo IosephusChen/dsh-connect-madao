@@ -1,7 +1,8 @@
+import { BRIDGE_AUTH_HEADER } from './bridge-auth.ts'
+
 const MAX_REQUEST_BYTES = 64 * 1024
 const MAX_RESPONSE_BYTES = 1024 * 1024
 const ROUTE = '/api/madao-bridge'
-
 const ALLOWED = new Set([
   'GET /healthz',
   'GET /diag/account',
@@ -109,6 +110,9 @@ export function createRemoteBridgeHandler({ port = 8765, fetchImpl = globalThis.
         method,
         headers: {
           accept: 'application/json',
+          // 桥接现在要求桥接令牌（本机其它进程不能白读额度/改凭证）。
+          // 转发器是唯一被授权的同源通道，所以由它统一带上 —— 前端不需要知道令牌。
+          authorization: BRIDGE_AUTH_HEADER,
           ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
         },
         ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),

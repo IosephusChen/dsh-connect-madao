@@ -47,8 +47,8 @@ test('Host proxies a real local GET and POST with only the JSON headers', { time
   assert.equal(save.status, 503)
   assert.deepEqual(await save.json(), { ok: false })
   assert.deepEqual(seen, [
-    { method: 'GET', url: '/v1/models', auth: undefined, cookie: undefined, body: '' },
-    { method: 'POST', url: '/diag/credentials', auth: undefined, cookie: undefined, body: JSON.stringify(body) },
+    { method: 'GET', url: '/v1/models', auth: 'Bearer bridge-local', cookie: undefined, body: '' },
+    { method: 'POST', url: '/diag/credentials', auth: 'Bearer bridge-local', cookie: undefined, body: JSON.stringify(body) },
   ])
 })
 

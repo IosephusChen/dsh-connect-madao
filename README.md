@@ -75,10 +75,22 @@ STS 由插件调 IAM 自动换取并按期续租；模型清单在每次启动�
 
 就这样。插件会自动：
 
-1. 起本地桥接服务 `http://127.0.0.1:8765/v1`
+1. 起本地桥接服务 `http://127.0.0.1:8765/v1`（端口可配，见下）
 2. 从网关拉当前模型清单（含倍率、是否多模态、可选思考强度）
 3. 通过 DSH ConfigEditor 把 `madao` 合并到 `llm-pi-ai.providers`，保留继承层和当前配置中的其他渠道
 4. 把 `madao` provider 注册进 DSH
+
+**端口冲突时换一个**：默认 8765。若该端口被别的程序占用（日志里会出现
+`EADDRINUSE`、面板显示「桥接服务未就绪」），在 profile 的 `cordis.patch.yml` 末尾加：
+
+```yaml
+- id: dsh-connect-madao
+  config:
+    port: 8770
+```
+
+插件会按这个值起桥接，并自动把 provider 的 `baseURL` 同步过去；设置面板走同源转发，
+不依赖具体端口，无需额外改动。
 
 **不需要手写任何 YAML**，上游上新模型或调价，重启即同步。目录不变时不会重复写入；更改桥接端口后会同步本插件管理的渠道地址。若同名 `madao` 渠道由用户自行配置，插件会保留并在日志中提示冲突。
 
@@ -129,16 +141,40 @@ node lib/bin.js serve --port 8765
 
 ---
 
+## 日志
+
+`~/.dsh-connect-madao/chat.log` 只记元数据，不记消息内容。
+
+体积控制（0.11 起）：请求行里的消息摘要按「聚合 + 头尾采样」输出，长度不随会话
+条数增长；文件超过 8MB 轮转成 `chat.log.1`，最多留两份。此前只 append 不轮转，
+实测一个月长到 87MB，其中 93% 是逐条列出的消息长度。
+
+排查空响应时该看的三处：
+
+- `chat in=...` 行：`est_tokens`（估算）、`实际发给网关`（真实 max_tokens）、
+  `sysHash`（前缀指纹，变了说明上游 prompt 在变）；
+- `chat done stream ...` 行：`cached=x/y`（前缀缓存命中，命中率高说明省额度）、
+  末尾的 `⚠` 标记（完全空响应 / content 为空）；
+- `UPSTREAM_ERROR`：上游错误码，内容审核是 `InferHub.ModelArts.81011.403`。
+
 ## 接口
+
+除 `/healthz` 外，所有接口都要求 `Authorization: Bearer bridge-local`（与写进 provider 的那个头一致，模型请求天然带着它）。带 `Origin` 的请求一律 403：桥接只服务本机引擎，不为任何网页提供 CORS。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/v1/chat/completions` | 对话，支持 `stream` |
 | GET | `/v1/models` | 当前网关模型清单（数量随上游动态变化，本机实测 9 个） |
-| GET | `/healthz` | 自检：凭证 / STS / 密钥协商 |
+| GET | `/healthz` | 存活与阶段；**无令牌时只回 `{ok, stage}`**，不暴露凭证、额度、模型数 |
 | GET / POST | `/diag/account`、`/diag/checkin` | 账号额度、签到状态 |
 | POST | `/diag/checkin`、`/diag/checkin/all` | 签今天的到 / 领取全部可领活动 |
 | GET / POST | `/settings` | 界面开关与自动签到状态（`composerChip` / `autoCheckin`） |
+
+手动调用时需要自己加头：
+
+```bash
+curl -H 'Authorization: Bearer bridge-local' http://127.0.0.1:8765/diag/credit
+```
 
 ---
 
@@ -162,6 +198,9 @@ src/
   auto-checkin.ts 自动签到调度器（默认关闭、每分钟 tick、15 分钟节流）
   provider-profile.ts 模型渠道经 ConfigEditor 运行时合并（保留其它 provider）
   remote-bridge.ts 远程/同源转发（connection.fetch.register，白名单固定路由）
+  bridge-auth.ts  桥接访问控制（拒绝 Origin、Bearer 令牌、healthz 最小信息）
+  models-cache.ts 模型清单本地缓存（网关不可达时用上次成功的清单）
+  retry.ts        指数退避与重投（额度失败退避、provider 写入撞 HMR 事务后重投）
   server.ts       OpenAI 兼容 HTTP 服务（含 /diag/*、/settings、/v1/*）
   bin.ts          CLI：serve / doctor / models
   client/
@@ -271,7 +310,10 @@ lib/              构建产物
 
 ## 致谢
 
-- **[@IosephusChen](https://github.com/IosephusChen)** —— 0.9.3 的两项修复均来自他的
+- **[@IosephusChen](https://github.com/IosephusChen)** —— 0.11.0 的桥接加固与稳定性修复
+  （拒绝浏览器来源 + Bearer 鉴权、停止时中止上游、错误帧不再补收尾、换账号清状态、
+  模型落盘缓存、额度/STS 退避、HMR 事务重投）来自他的
+  [PR #5](https://github.com/XLNC-L/dsh-connect-madao/pull/5)；0.9.3 的两项修复来自
   [PR #2](https://github.com/XLNC-L/dsh-connect-madao/pull/2)：设置面板改走 DSH 同源转发
   （修复 NAS/远程访问时连不上本地桥接）、模型渠道经 `configEditor` 运行时合并
   （修复码道模型被其它渠道配置覆盖）。
